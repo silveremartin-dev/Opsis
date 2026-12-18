@@ -638,8 +638,8 @@ class VisualObjectIdentifier:
             return None
 
         match = (
-            self._query_gemini_vision(sheet_jpeg, keyframe_idx=0)
-            or self._query_google_vision_web_detection(sheet_jpeg, keyframe_idx=0)
+            self._query_gemini_vision(sheet_jpeg, frame_idx=0)
+            or self._query_google_vision_web_detection(sheet_jpeg, frame_idx=0)
         )
         if match is None:
             return None

@@ -23,3 +23,14 @@ def test_build_multiview_contact_sheet_encodes_valid_jpeg():
 
 def test_build_multiview_contact_sheet_empty_returns_none():
     assert build_multiview_contact_sheet([]) is None
+
+
+def test_identify_from_multiview_crops_calls_with_valid_signature():
+    from opsis.visual_object_identifier import VisualObjectIdentifier
+
+    ident = VisualObjectIdentifier(google_vision_api_key="", gemini_api_key="", serpapi_api_key="")
+    ident.google_vision_api_key = ""
+    ident.gemini_api_key = ""
+    crop = np.full((64, 64, 4), 180, dtype=np.uint8)
+    # Without API keys, returns None cleanly without TypeError
+    assert ident.identify_from_multiview_crops([crop, crop]) is None
