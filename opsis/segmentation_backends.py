@@ -186,6 +186,22 @@ def _try_birefnet_gpu(rgb: np.ndarray) -> Optional[np.ndarray]:
         return None
 
 
+def unload_segmentation_models() -> None:
+    """Releases cached GPU segmentation models (BiRefNet/RMBG-2.0) to prevent Colab OOM."""
+    global _BIREFNET_MODEL
+    if _BIREFNET_MODEL is not None:
+        del _BIREFNET_MODEL
+        _BIREFNET_MODEL = None
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def refine_object_cutout_rgba(
     crop_rgba: np.ndarray,
     use_gpu: bool = False,

@@ -397,6 +397,15 @@ def _try_hunyuan3d_mv_gpu(
         import torch
         if not torch.cuda.is_available():
             return None
+        total_vram_gb = torch.cuda.get_device_properties(0).total_memory / float(1024 ** 3)
+        if total_vram_gb < 18.0:
+            print(
+                f"  [3D-PLUGIN:hunyuan3d-2mv] Skipping 2mv on {total_vram_gb:.1f} GB GPU (requires >=18 GB VRAM; using Hunyuan3D-2mini + 6-Face Bake).",
+                flush=True,
+            )
+            _HY3D_MV_FAILED = True
+            return None
+        _free_gpu_memory()
         from PIL import Image
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
 

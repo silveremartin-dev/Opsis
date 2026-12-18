@@ -52,7 +52,7 @@ from opsis.scene_object_registry import (
     _semantic_object_family,
     infer_role_and_function,
 )
-from opsis.segmentation_backends import refine_object_cutout_rgba
+from opsis.segmentation_backends import refine_object_cutout_rgba, unload_segmentation_models
 from opsis.visual_object_identifier import VisualObjectIdentifier
 from opsis.visual_reid import reidentify_objects_multimodal
 from opsis.web_physical_grounding import PhysicalSpecResolver
@@ -124,12 +124,13 @@ def extract_objects_from_shot(
         flush=True,
     )
 
-    # Refine primary track's harvested RGBA cutouts with BiRefNet / RMBG-2.0 on GPU
+    # Refine primary track's harvested RGBA cutouts with BiRefNet / RMBG-2.0 on GPU, then free VRAM/RAM
     seg_backend = "passthrough"
     if use_gpu and tracks:
         for v in (tracks[0].harvested_views or []):
             if v.crop_rgba is not None:
                 v.crop_rgba, seg_backend = refine_object_cutout_rgba(v.crop_rgba, use_gpu=True)
+        unload_segmentation_models()
 
     # Per-object metric Depth-Pro calibration across co-visible keyframes (when GPU available)
     if use_gpu and tracks:
