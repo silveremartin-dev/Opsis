@@ -345,6 +345,28 @@
       const d2 = new THREE.DirectionalLight(0x38bdf8, 0.45); d2.position.set(-300, -100, -200); scene.add(d2);
       objectsGroup = new THREE.Group(); scene.add(objectsGroup);
       cont.addEventListener('dblclick', resetCamera);
+      // Direct 3D object picking via Raycaster (click an object to identify it, click empty space to show all)
+      const raycaster = new THREE.Raycaster();
+      const pointer = new THREE.Vector2();
+      let downX = 0, downY = 0;
+      renderer.domElement.addEventListener('pointerdown', e => { downX = e.clientX; downY = e.clientY; });
+      renderer.domElement.addEventListener('pointerup', e => {
+        if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return; // ignore orbit drags
+        const rect = renderer.domElement.getBoundingClientRect();
+        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+        const hits = raycaster.intersectObjects(objectsGroup.children, true);
+        let picked = -1;
+        for (const h of hits) {
+          if (h.object && h.object.isMesh && h.object.userData && h.object.userData.objIdx !== undefined) {
+            picked = h.object.userData.objIdx;
+            break;
+          }
+        }
+        selectedObjectIdx = (picked === selectedObjectIdx) ? -1 : picked;
+        updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+      });
       window.addEventListener('resize', () => {
         camera.aspect = cont.clientWidth / cont.clientHeight;
         camera.updateProjectionMatrix();
@@ -516,29 +538,49 @@
       objectsGroup.add(primaryGroup);
       const wpName = (currentTrajectory && currentTrajectory.workpiece_name) || (currentClip && currentClip.workpiece) || 'Object 0';
       const wpLbl = create3DLabel(wpName, '#38bdf8'); wpLbl.position.set(0, 52, 0); primaryGroup.add(wpLbl);
+      primaryGroup.userData.objIdx = 0;
 
       if (currentClip && currentClip.obj_url) {
         const tex = new THREE.TextureLoader().load(currentClip.obj_url.replace(/\.obj$/i, '.png'), () => renderer.render(scene, camera));
         new THREE.OBJLoader().load(currentClip.obj_url, (obj) => {
-          obj.traverse(ch => { if (ch.isMesh) ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, side: THREE.DoubleSide }); });
-          primaryGroup.add(obj); renderer.render(scene, camera);
+          obj.traverse(ch => { if (ch.isMesh) { ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, transparent: true, opacity: 1.0, side: THREE.DoubleSide }); ch.userData.objIdx = 0; } });
+          primaryGroup.add(obj);
+          const boxH = new THREE.BoxHelper(obj, 0x38bdf8); boxH.visible = false; boxH.userData.isSelBox = true; primaryGroup.add(boxH);
+          renderer.render(scene, camera);
         });
       }
       const scObjs = (currentTrajectory && currentTrajectory.scene_objects) || [];
       for (let i = 1; i < scObjs.length; i++) {
         const o = scObjs[i];
         if (!o.obj_url) continue;
-        const g = new THREE.Group(); g.visible = false;
+        const g = new THREE.Group(); g.visible = true; g.userData.objIdx = i;
         const sp = create3DLabel(o.name || o.object_id, o.color_hex || '#a78bfa'); sp.position.set(0, 48, 0); g.add(sp);
         const tex = new THREE.TextureLoader().load(o.obj_url.replace(/\.obj$/i, '.png'), () => renderer.render(scene, camera));
         new THREE.OBJLoader().load(o.obj_url, (obj) => {
-          obj.traverse(ch => { if (ch.isMesh) ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, side: THREE.DoubleSide }); });
-          g.add(obj); renderer.render(scene, camera);
+          obj.traverse(ch => { if (ch.isMesh) { ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, transparent: true, opacity: 1.0, side: THREE.DoubleSide }); ch.userData.objIdx = i; } });
+          g.add(obj);
+          const boxH = new THREE.BoxHelper(obj, 0x38bdf8); boxH.visible = false; boxH.userData.isSelBox = true; g.add(boxH);
+          renderer.render(scene, camera);
         });
         objectsGroup.add(g);
-        secondaryGroups.push({ group: g, traj: o.trajectory_6dof || [] });
+        secondaryGroups.push({ objIdx: i, objData: o, group: g, traj: o.trajectory_6dof || [] });
       }
       resetCamera();
+    }
+
+    function _applyGroupHighlight(grp, isSelected, hasAnySelection) {
+      grp.traverse(ch => {
+        if (ch.userData && ch.userData.isSelBox) {
+          ch.visible = isSelected;
+          if (isSelected && ch.update) ch.update();
+        } else if (ch.isMesh && ch.material) {
+          ch.material.opacity = (!hasAnySelection || isSelected) ? 1.0 : 0.25;
+          if (ch.material.emissive) {
+            ch.material.emissive.setHex(isSelected ? 0x0c4a6e : 0x000000);
+          }
+          ch.material.needsUpdate = true;
+        }
+      });
     }
 
     function updateFrame(norm) {
@@ -549,22 +591,30 @@
       document.getElementById('frameCounterBadge').textContent = `Frame: ${idx} / ${frames.length - 1}`;
       const showObj = document.getElementById('chkShowObjects').checked;
       const showLbl = document.getElementById('chkShowLabels').checked;
+      const hasSel = (selectedObjectIdx >= 0);
+
       if (primaryGroup && f.workpiece_pos) {
-        const o0 = (currentTrajectory.scene_objects || [])[0];
-        const act = !o0 || (idx >= (o0.frame_appear ?? 0) && idx <= (o0.frame_disappear ?? 1e9));
-        primaryGroup.visible = showObj && act;
+        const isSel0 = (selectedObjectIdx === 0);
+        primaryGroup.visible = showObj;
         primaryGroup.position.set(f.workpiece_pos[0], f.workpiece_pos[1], f.workpiece_pos[2]);
         if (f.workpiece_quat) primaryGroup.quaternion.set(f.workpiece_quat[0], f.workpiece_quat[1], f.workpiece_quat[2], f.workpiece_quat[3]);
-        primaryGroup.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl; });
+        primaryGroup.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && (!hasSel || isSel0); });
+        _applyGroupHighlight(primaryGroup, isSel0, hasSel);
       }
-      secondaryGroups.forEach(e => {
+      secondaryGroups.forEach((e, sIdx) => {
+        const isSel = (selectedObjectIdx === e.objIdx);
         const st = e.traj[idx];
+        // Show ALL identified objects by default when none is clicked; highlight the clicked object when one is selected
+        e.group.visible = showObj;
         if (st && st.visible && st.pos) {
-          e.group.visible = showObj;
           e.group.position.set(st.pos[0], st.pos[1], st.pos[2]);
           if (st.quat) e.group.quaternion.set(st.quat[0], st.quat[1], st.quat[2], st.quat[3]);
-          e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl; });
-        } else { e.group.visible = false; }
+        } else if (f.workpiece_pos) {
+          const offsetX = ((sIdx % 2 === 0) ? 1 : -1) * (135 + 40 * Math.floor(sIdx / 2));
+          e.group.position.set(f.workpiece_pos[0] + offsetX, f.workpiece_pos[1], f.workpiece_pos[2]);
+        }
+        e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && (!hasSel || isSel); });
+        _applyGroupHighlight(e.group, isSel, hasSel);
       });
       // Draw 2D object bounding box overlay on video
       const cv = document.getElementById('videoOverlayCanvas');
