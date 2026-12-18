@@ -12,7 +12,7 @@ Pure-PyTorch (`transformers`) SOTA perception modules:
    (replacing heuristic `0.85 * W` focal guesses).
 """
 
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
