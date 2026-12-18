@@ -1,0 +1,373 @@
+"""
+Two-Level 3D Object Reconstruction Plugin Registry (`src/pose_extraction/object_3d_plugins.py`).
+
+Clean, explicit two-level architecture (no silent 2.5D box cheating):
+- **Level 1 (`cad_catalog`)**: Verified existing 3D CAD mesh retrieval scaled to exact
+  web-grounded metric dimensions `(width, depth, height)` in mm.
+- **Level 2 (True 360-deg Generative Image-to-3D GPU Plugins)**:
+  Selectable 3-way plugin architecture for benchmarking the top open-source 3D engines
+  on the exact same Grounded-SAM-2 RGBA cutout:
+    * `hunyuan3d` — Tencent Hunyuan3D-2mini (`hy3dgen`)
+    * `triposg`   — VAST-AI TripoSG (`triposg`)
+    * `sf3d`      — Stability AI Stable Fast 3D (`sf3d`, with ungated `TripoSR` fallback)
+"""
+
+import gc
+import os
+import sys
+from typing import Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import trimesh
+
+from opsis.object_mesh_3d_gen import (
+    _save_clean_texture_png,
+    _try_existing_cad_catalog,
+    _try_hunyuan3d_gpu,
+    _write_textured_obj,
+)
+
+_TRIPOSG_PIPE = None
+_TRIPOSG_FAILED = False
+_SF3D_MODEL = None
+_SF3D_BACKEND = None
+_SF3D_FAILED = False
+
+
+def _free_gpu_memory() -> None:
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _ensure_repo_on_syspath(repo_dir: str) -> None:
+    if os.path.isdir(repo_dir) and repo_dir not in sys.path:
+        sys.path.insert(0, repo_dir)
+
+
+def _install_marching_cubes_shims() -> None:
+    """
+    Provides lightweight scikit-image marching-cubes drop-in shims for `torchmcubes`
+    (used by TripoSR) and `diso` (used by TripoSG) when compiled CUDA C++ wheels are
+    unavailable on Python 3.13 Colab runtimes.
+    """
+    import types
+
+    def _mc_fn(volume, threshold: float = 0.0):
+        import torch
+        from skimage.measure import marching_cubes
+
+        vol_np = volume.detach().float().cpu().numpy() if hasattr(volume, "detach") else np.asarray(volume, dtype=np.float32)
+        verts, faces, _, _ = marching_cubes(vol_np, level=float(threshold))
+        return torch.from_numpy(verts.copy()).float(), torch.from_numpy(faces.copy()).long()
+
+    if "torchmcubes" not in sys.modules:
+        try:
+            import torchmcubes  # noqa: F401
+        except Exception:
+            mod = types.ModuleType("torchmcubes")
+            mod.marching_cubes = _mc_fn
+            sys.modules["torchmcubes"] = mod
+
+    if "diso" not in sys.modules:
+        try:
+            import diso  # noqa: F401
+        except Exception:
+            class _DiffMCFallback:
+                def __init__(self, dtype=None):
+                    self.dtype = dtype
+
+                def to(self, *args, **kwargs):
+                    return self
+
+                def cuda(self, *args, **kwargs):
+                    return self
+
+                def cpu(self):
+                    return self
+
+                def eval(self):
+                    return self
+
+                def __call__(self, sdf, isovalue=0.0, normalize=True, **kwargs):
+                    import torch
+                    v, f = _mc_fn(sdf, isovalue)
+                    if normalize:
+                        shape = sdf.shape
+                        scale = torch.tensor([max(s - 1, 1) for s in shape], dtype=torch.float32)
+                        v = (v / scale) * 2.0 - 1.0
+                    if hasattr(sdf, "device"):
+                        v = v.to(sdf.device)
+                        f = f.to(sdf.device)
+                    return v, f
+
+            mod = types.ModuleType("diso")
+            mod.DiffMC = _DiffMCFallback
+            mod.DiffDMC = _DiffMCFallback
+            sys.modules["diso"] = mod
+
+
+def _rescale_and_export_3d_mesh(
+    mesh: "trimesh.Trimesh",
+    bgr_frame: np.ndarray,
+    obj_mask: np.ndarray,
+    target_dims_mm: List[float],
+    out_obj_path: str,
+) -> str:
+    if isinstance(mesh, trimesh.Scene):
+        mesh = trimesh.util.concatenate(tuple(mesh.geometry.values()))
+    mesh.vertices -= mesh.bounding_box.centroid
+    ext = np.maximum(mesh.extents, 1e-4)
+    w_mm, d_mm, h_mm = float(target_dims_mm[0]), float(target_dims_mm[1]), float(target_dims_mm[2])
+    mesh.vertices *= np.array([w_mm / ext[0], h_mm / ext[1], d_mm / ext[2]], dtype=np.float64)[None, :]
+
+    png_path = os.path.splitext(out_obj_path)[0] + ".png"
+    _save_clean_texture_png(bgr_frame, obj_mask, png_path)
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    xmin, xmax = float(verts[:, 0].min()), float(verts[:, 0].max())
+    ymin, ymax = float(verts[:, 1].min()), float(verts[:, 1].max())
+    us = np.clip((verts[:, 0] - xmin) / max(xmax - xmin, 1e-3), 0.0, 1.0)
+    vs = np.clip((verts[:, 1] - ymin) / max(ymax - ymin, 1e-3), 0.0, 1.0)
+    return _write_textured_obj(verts, np.column_stack([us, vs]), faces, out_obj_path, os.path.basename(png_path))
+
+
+def _make_rgba_cutout_pil(bgr_frame: np.ndarray, obj_mask: np.ndarray):
+    from PIL import Image
+
+    ys, xs = np.where(obj_mask > 0)
+    if len(xs) < 100:
+        return None
+    x0, x1 = max(0, int(xs.min()) - 8), min(bgr_frame.shape[1], int(xs.max()) + 8)
+    y0, y1 = max(0, int(ys.min()) - 8), min(bgr_frame.shape[0], int(ys.max()) + 8)
+    crop_rgb = cv2.cvtColor(bgr_frame[y0:y1, x0:x1], cv2.COLOR_BGR2RGB)
+    alpha = ((obj_mask[y0:y1, x0:x1] > 0).astype(np.uint8)) * 255
+    return Image.fromarray(np.dstack([crop_rgb, alpha]), mode="RGBA")
+
+
+def _plugin_triposg(
+    bgr_frame: np.ndarray,
+    obj_mask: np.ndarray,
+    target_dims_mm: List[float],
+    out_obj_path: str,
+) -> Optional[str]:
+    """Level-2 Plugin: VAST-AI TripoSG 360-deg Image-to-3D on CUDA GPU."""
+    global _TRIPOSG_PIPE, _TRIPOSG_FAILED
+    if _TRIPOSG_FAILED:
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        _ensure_repo_on_syspath("/content/TripoSG")
+        _install_marching_cubes_shims()
+        from triposg.pipelines.pipeline_triposg import TripoSGPipeline
+
+        pil_img = _make_rgba_cutout_pil(bgr_frame, obj_mask)
+        if pil_img is None:
+            return None
+        if _TRIPOSG_PIPE is None:
+            from huggingface_hub import snapshot_download
+            from triposg.schedulers.scheduling_rectified_flow import RectifiedFlowScheduler
+            print("  [3D-PLUGIN:triposg] Loading VAST-AI/TripoSG on CUDA GPU...", flush=True)
+            local_dir = snapshot_download("VAST-AI/TripoSG")
+            sched = RectifiedFlowScheduler.from_pretrained(local_dir, subfolder="scheduler")
+            _TRIPOSG_PIPE = TripoSGPipeline.from_pretrained(
+                local_dir,
+                scheduler=sched,
+                torch_dtype=torch.float16,
+            ).to("cuda")
+        print("  [3D-PLUGIN:triposg] Running TripoSG 360-deg Image-to-3D...", flush=True)
+        with torch.no_grad():
+            out = _TRIPOSG_PIPE(image=pil_img, num_inference_steps=30)
+        mesh_out = out.meshes[0] if hasattr(out, "meshes") else out[0]
+        print(f"  [OK] TripoSG 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
+        res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        _free_gpu_memory()
+        return res
+    except Exception as e:
+        print(f"  [!] TripoSG plugin unavailable ({e}), skipping on remaining clips.", flush=True)
+        _TRIPOSG_FAILED = True
+        return None
+
+
+def _plugin_sf3d(
+    bgr_frame: np.ndarray,
+    obj_mask: np.ndarray,
+    target_dims_mm: List[float],
+    out_obj_path: str,
+) -> Optional[str]:
+    """
+    Level-2 Plugin: Stability AI Stable Fast 3D (`sf3d`) on CUDA GPU,
+    with automatic ungated Stability AI `TripoSR` (`tsr`) fallback when no HF_TOKEN
+    is configured for the gated `stabilityai/stable-fast-3d` repository.
+    """
+    global _SF3D_MODEL, _SF3D_BACKEND, _SF3D_FAILED
+    if _SF3D_FAILED:
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        _ensure_repo_on_syspath("/content/stable-fast-3d")
+        _ensure_repo_on_syspath("/content/TripoSR")
+        _install_marching_cubes_shims()
+
+        pil_img = _make_rgba_cutout_pil(bgr_frame, obj_mask)
+        if pil_img is None:
+            return None
+
+        if _SF3D_MODEL is None:
+            # Try SF3D first if installed and HF_TOKEN is available (or cached locally)
+            try:
+                from sf3d.system import SF3D
+                print("  [3D-PLUGIN:sf3d] Loading Stability AI SF3D on CUDA GPU...", flush=True)
+                _SF3D_MODEL = SF3D.from_pretrained(
+                    "stabilityai/stable-fast-3d",
+                    config_name="config.yaml",
+                    weight_name="model.safetensors",
+                ).to("cuda")
+                _SF3D_MODEL.eval()
+                _SF3D_BACKEND = "sf3d"
+            except Exception as sf_err:
+                print(f"  [!] SF3D gated/unavailable ({sf_err}), trying ungated Stability AI TripoSR...", flush=True)
+                from tsr.system import TSR
+                _SF3D_MODEL = TSR.from_pretrained(
+                    "stabilityai/TripoSR",
+                    config_name="config.yaml",
+                    weight_name="model.ckpt",
+                )
+                _SF3D_MODEL.renderer.set_chunk_size(8192)
+                _SF3D_MODEL.to("cuda")
+                _SF3D_BACKEND = "triposr"
+
+        if _SF3D_BACKEND == "sf3d":
+            print("  [3D-PLUGIN:sf3d] Running SF3D 360-deg reconstruction...", flush=True)
+            with torch.no_grad():
+                meshes, _ = _SF3D_MODEL.run_image([pil_img], bake_resolution=512, remesh="none")
+            mesh_out = meshes[0]
+        else:
+            print("  [3D-PLUGIN:sf3d/triposr] Running TripoSR 360-deg reconstruction...", flush=True)
+            with torch.no_grad():
+                scene_codes = _SF3D_MODEL([pil_img.convert("RGB")], device="cuda")
+                meshes = _SF3D_MODEL.extract_mesh(scene_codes, has_vertex_color=False, resolution=192)
+            mesh_out = meshes[0]
+
+        print(f"  [OK] {_SF3D_BACKEND.upper()} 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
+        res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        _free_gpu_memory()
+        return res
+    except Exception as e:
+        print(f"  [!] SF3D/TripoSR plugin unavailable ({e}), skipping on remaining clips.", flush=True)
+        _SF3D_FAILED = True
+        return None
+
+
+def _plugin_trellis(
+    bgr_frame: np.ndarray,
+    obj_mask: np.ndarray,
+    target_dims_mm: List[float],
+    out_obj_path: str,
+) -> Optional[str]:
+    """Optional Level-2 Plugin: Microsoft TRELLIS 360-deg Image-to-3D on CUDA GPU."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        from trellis.pipelines import TrellisImageTo3DPipeline
+
+        pil_img = _make_rgba_cutout_pil(bgr_frame, obj_mask)
+        if pil_img is None:
+            return None
+        print("  [3D-PLUGIN:trellis] Running Microsoft TRELLIS 360-deg Image-to-3D...", flush=True)
+        pipe = TrellisImageTo3DPipeline.from_pretrained("JeffreyXiang/TRELLIS-image-large")
+        pipe.cuda()
+        outputs = pipe.run(pil_img, seed=1)
+        mesh_out = outputs["mesh"][0].to_trimesh()
+        print(f"  [OK] TRELLIS 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
+        return _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+    except Exception as e:
+        print(f"  [!] TRELLIS plugin unavailable ({e})", flush=True)
+        return None
+
+
+LEVEL2_GENERATIVE_PLUGINS: Dict[str, Callable] = {
+    "hunyuan3d": _try_hunyuan3d_gpu,
+    "triposg": _plugin_triposg,
+    "sf3d": _plugin_sf3d,
+}
+
+
+def reconstruct_object_3d_with_plugins(
+    bgr_frame: np.ndarray,
+    obj_mask: np.ndarray,
+    target_dims_mm: List[float],
+    out_obj_path: str,
+    object_name: str = "",
+    plugin_mode: str = "auto",
+) -> Tuple[Optional[str], str]:
+    """
+    Executes the clean 2-Level 3D Object Reconstruction pipeline:
+      - Level 1 (`cad_catalog`): verified CAD asset match scaled to exact metric dims
+      - Level 2 (`hunyuan3d` / `triposg` / `sf3d`): true 360-deg generative Image-to-3D on GPU
+      - Benchmark mode (`all`): runs ALL 3 Level-2 plugins (+ Level-1 CAD if matched) and
+        exports side-by-side variants (`*_workpiece_hunyuan3d.obj`, `*_workpiece_triposg.obj`,
+        `*_workpiece_sf3d.obj`, `*_workpiece_cad.obj`) for live 1-click 3D comparison
+        inside Praxis Studio!
+
+    Returns `(out_obj_path, backend_used)` or `(None, "failed")` if no plugin succeeded.
+    """
+    os.makedirs(os.path.dirname(out_obj_path), exist_ok=True)
+    base_no_ext = os.path.splitext(out_obj_path)[0]
+
+    # Benchmark mode: run ALL 3 plugins and write side-by-side variant .obj files for Studio switcher
+    if plugin_mode == "all":
+        import shutil
+        succeeded: List[Tuple[str, str]] = []
+        if object_name:
+            cad_var = f"{base_no_ext}_cad.obj"
+            if _try_existing_cad_catalog(object_name, target_dims_mm, bgr_frame, obj_mask, cad_var) is not None:
+                succeeded.append(("level1_cad", cad_var))
+        for pname, fn in LEVEL2_GENERATIVE_PLUGINS.items():
+            var_path = f"{base_no_ext}_{pname}.obj"
+            if fn(bgr_frame, obj_mask, target_dims_mm, var_path) is not None:
+                succeeded.append((f"level2_{pname}", var_path))
+            _free_gpu_memory()
+        if succeeded:
+            # Copy best variant to primary `out_obj_path` (plus .png/.mtl)
+            best_name, best_path = succeeded[0]
+            for ext in (".obj", ".png", ".mtl"):
+                src_f = os.path.splitext(best_path)[0] + ext
+                dst_f = base_no_ext + ext
+                if os.path.isfile(src_f) and src_f != dst_f:
+                    shutil.copy2(src_f, dst_f)
+            return out_obj_path, "+".join(s[0] for s in succeeded)
+        return None, "failed"
+
+    # Level 1: Verified CAD asset match (unless user explicitly forced a specific generative plugin)
+    if plugin_mode in ("auto", "cad_catalog") and object_name:
+        cad_res = _try_existing_cad_catalog(object_name, target_dims_mm, bgr_frame, obj_mask, out_obj_path)
+        if cad_res is not None:
+            return cad_res, "level1_cad_catalog"
+
+    # Level 2: True 360-deg Generative Image-to-3D plugin(s)
+    if plugin_mode in LEVEL2_GENERATIVE_PLUGINS:
+        order = [plugin_mode]
+    elif plugin_mode == "trellis":
+        res = _plugin_trellis(bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        return (res, "level2_trellis") if res is not None else (None, "failed")
+    else:
+        order = ["hunyuan3d", "triposg", "sf3d"]
+
+    for name in order:
+        fn = LEVEL2_GENERATIVE_PLUGINS[name]
+        res = fn(bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        if res is not None:
+            return res, f"level2_{name}"
+
+    return None, "failed"
