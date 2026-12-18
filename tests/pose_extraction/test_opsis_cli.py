@@ -64,3 +64,11 @@ def test_hand_ruler_arbitrator_available_in_opsis():
     dims, info = arbitrate_metric_object_dims(tr, rh_3d, None, fx=960.0, fy=960.0, img_w=1280, img_h=720, vlm_or_catalog_dims_mm=[91.0, 26.0, 18.0])
     assert info["source"] == "hand_ruler_override"
     assert 190.0 <= dims[0] <= 210.0
+
+
+def test_reconstruct_object_3d_with_plugins_signature():
+    import inspect
+    from opsis.object_3d_plugins import reconstruct_object_3d_with_plugins
+
+    params = list(inspect.signature(reconstruct_object_3d_with_plugins).parameters.keys())
+    assert params == ["bgr_frame", "obj_mask", "target_dims_mm", "out_obj_path", "object_name", "plugin_mode"]

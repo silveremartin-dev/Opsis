@@ -174,23 +174,24 @@ def extract_objects_from_shot(
     obj_url_out = ""
     mesh_solver_used = "None (CPU discovery)"
     if use_gpu and primary_tr and primary_tr.harvested_views:
-        from src.pose_extraction.object_3d_plugins import generate_3d_object_with_plugins
         best_v = primary_tr.harvested_views[0]
         crop_rgba = best_v.crop_rgba
         out_obj = os.path.join(MODELS_DIR, f"{clip_id}_workpiece.obj")
         try:
+            from opsis.object_3d_plugins import reconstruct_object_3d_with_plugins
+
             rgb_bgr = cv2.cvtColor(crop_rgba[:, :, :3], cv2.COLOR_RGB2BGR)
             mask = (crop_rgba[:, :, 3] > 127).astype(np.uint8) * 255 if crop_rgba.shape[2] == 4 else np.full(crop_rgba.shape[:2], 255, dtype=np.uint8)
-            plugin_res = generate_3d_object_with_plugins(
-                rgb_bgr=rgb_bgr,
-                mask=mask,
-                dims_mm=dims,
+            built_obj, backend_used = reconstruct_object_3d_with_plugins(
+                bgr_frame=rgb_bgr,
+                obj_mask=mask,
+                target_dims_mm=dims,
                 out_obj_path=out_obj,
                 object_name=spec.name,
-                plugin=object_3d_plugin,
+                plugin_mode=object_3d_plugin,
             )
-            mesh_solver_used = (plugin_res or {}).get("winner_plugin", object_3d_plugin)
-            if os.path.isfile(out_obj):
+            mesh_solver_used = backend_used or object_3d_plugin
+            if built_obj and os.path.isfile(out_obj):
                 crops = [v.crop_rgba for v in primary_tr.harvested_views if v.crop_rgba is not None]
                 if crops:
                     bake_multiview_texture_onto_obj(out_obj, crops, dims, out_obj_path=out_obj)
