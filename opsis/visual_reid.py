@@ -29,6 +29,23 @@ _DINO_PROC = None
 _DINO_FAILED = False
 
 
+def unload_dinov2() -> None:
+    """Releases cached DINOv2 model from GPU & CPU RAM after cross-cut Re-ID."""
+    global _DINO_MODEL, _DINO_PROC
+    if _DINO_MODEL is not None:
+        del _DINO_MODEL
+        _DINO_MODEL = None
+    _DINO_PROC = None
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _load_dinov2_gpu():
     """Lazily loads `facebook/dinov2-small` on CUDA GPU; returns `(proc, model)` or `(None, None)`."""
     global _DINO_MODEL, _DINO_PROC, _DINO_FAILED

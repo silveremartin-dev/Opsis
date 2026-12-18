@@ -29,6 +29,23 @@ _FLORENCE_PROCESSOR = None
 _FLORENCE_FAILED = False
 
 
+def unload_florence2() -> None:
+    """Releases cached Florence-2 model from GPU & CPU RAM between staged batch passes."""
+    global _FLORENCE_MODEL, _FLORENCE_PROCESSOR
+    if _FLORENCE_MODEL is not None:
+        del _FLORENCE_MODEL
+        _FLORENCE_MODEL = None
+    _FLORENCE_PROCESSOR = None
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _compute_crop_hsv_hist(bgr_crop: np.ndarray) -> np.ndarray:
     """Computes a normalized 16x16 H-S histogram for visual identity matching across frames."""
     hsv = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2HSV)

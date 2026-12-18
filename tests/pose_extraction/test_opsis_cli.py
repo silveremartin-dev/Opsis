@@ -72,3 +72,22 @@ def test_reconstruct_object_3d_with_plugins_signature():
 
     params = list(inspect.signature(reconstruct_object_3d_with_plugins).parameters.keys())
     assert params == ["bgr_frame", "obj_mask", "target_dims_mm", "out_obj_path", "object_name", "plugin_mode"]
+
+
+def test_staged_batch_gpu_unload_hooks_callable():
+    from opsis.florence2_detector import unload_florence2
+    from opsis.grounded_sam2_detector import unload_depth_pro
+    from opsis.multiview_geometry import unload_multiview_models
+    from opsis.object_3d_plugins import unload_3d_plugins
+    from opsis.segmentation_backends import unload_segmentation_models
+    from opsis.visual_reid import unload_dinov2
+
+    for fn in (
+        unload_segmentation_models,
+        unload_depth_pro,
+        unload_multiview_models,
+        unload_3d_plugins,
+        unload_florence2,
+        unload_dinov2,
+    ):
+        fn()

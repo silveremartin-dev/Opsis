@@ -38,13 +38,17 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from opsis.florence2_detector import unload_florence2
+from opsis.grounded_sam2_detector import unload_depth_pro
 from opsis.hoi_contact_refiner import refine_hoi_contact_poses
 from opsis.mesh_qa import audit_reconstructed_object_3d
 from opsis.metric_scale_graph import ScaleNodeInput, solve_scene_relative_scales
 from opsis.multiview_geometry import (
     estimate_multiview_orbit_geometry,
     order_crops_for_six_face_baking,
+    unload_multiview_models,
 )
+from opsis.object_3d_plugins import unload_3d_plugins
 from opsis.object_mesh_3d_gen import export_coacd_collision_parts
 from opsis.praxis_bridge import export_praxis_object_pack
 from opsis.scene_object_registry import (
@@ -54,7 +58,7 @@ from opsis.scene_object_registry import (
 )
 from opsis.segmentation_backends import refine_object_cutout_rgba, unload_segmentation_models
 from opsis.visual_object_identifier import VisualObjectIdentifier
-from opsis.visual_reid import reidentify_objects_multimodal
+from opsis.visual_reid import reidentify_objects_multimodal, unload_dinov2
 from opsis.web_physical_grounding import PhysicalSpecResolver
 from src.ingestion.automated_slicer import AutomatedVideoSlicer, download_and_auto_slice_youtube
 from opsis.object_solver import (
@@ -386,25 +390,313 @@ def process_video_shots(
     object_3d_plugin: str = "hunyuan3d",
     bundle_zip_path: str = "",
 ) -> Dict:
-    """Runs Opsis extraction across one or more 0-cut shots, runs cross-cut Re-ID, and writes a Studio bundle."""
+    """
+    Runs Opsis extraction across one or more 0-cut shots using **Staged Batch GPU
+    Execution**: each heavy foundation model (`BiRefNet`, `Depth-Pro`, `VGGT-1B`,
+    `Hunyuan3D-2mini/2mv`, `Florence-2`, `DINOv2`) is loaded ONCE for the entire
+    batch, processes all clips, and is immediately unloaded before the next model
+    loads — eliminating N× reload overhead and preventing T4/Colab OOM kills.
+    """
     os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(CLIPS_DIR, exist_ok=True)
+    os.makedirs(PROCESSED_DIR, exist_ok=True)
+    os.makedirs(MODELS_DIR, exist_ok=True)
     t0 = time.time()
+
+    # ── PASS 1 (CPU): Video metadata + multi-object discovery across ALL clips ──
+    states: List[Dict] = []
+    for mp4 in mp4_paths:
+        clip_id = os.path.splitext(os.path.basename(mp4))[0]
+        cap = cv2.VideoCapture(mp4)
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+        fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        cap.release()
+        dur_sec = round(n_frames / max(fps, 1.0), 2)
+        fx, fy, cx, cy = estimate_youtube_camera_intrinsics(w, h)
+
+        tracks = discover_scene_object_tracks(
+            video_path=mp4,
+            rh_2d_seq=None,
+            lh_2d_seq=None,
+            sample_interval_sec=1.0,
+            max_objects=6,
+            has_hands=has_hands,
+            use_gpu=False,
+        )
+        print(
+            f"[OPSIS] {clip_id}: discovered {len(tracks)} track(s) (has_hands={has_hands}): "
+            + ", ".join(f"{t.track_id}[f={t.frame_appear}..{t.frame_disappear}, views={len(t.harvested_views)}]" for t in tracks),
+            flush=True,
+        )
+        states.append({
+            "mp4": mp4, "clip_id": clip_id, "w": w, "h": h, "fps": fps,
+            "n_frames": n_frames, "dur_sec": dur_sec,
+            "fx": fx, "fy": fy, "cx": cx, "cy": cy, "z_ref_mm": 750.0,
+            "per_obj_depths": {}, "tracks": tracks, "seg_backend": "passthrough",
+            "track_mv_geom": {}, "primary_mv_geom_obj": None,
+        })
+
+    # ── PASS 2 (GPU Model 1 — BiRefNet/RMBG-2.0, loaded ONCE for all clips) ──
+    if use_gpu:
+        print(f"[BATCH PASS 2/8] BiRefNet/RMBG foreground matting across {len(states)} clip(s)...", flush=True)
+        for st in states:
+            if st["tracks"]:
+                for v in (st["tracks"][0].harvested_views or []):
+                    if v.crop_rgba is not None:
+                        v.crop_rgba, st["seg_backend"] = refine_object_cutout_rgba(v.crop_rgba, use_gpu=True)
+        unload_segmentation_models()
+
+    # ── PASS 3 (GPU Model 2 — Depth-Pro, loaded ONCE for all clips) ──
+    if use_gpu:
+        print(f"[BATCH PASS 3/8] Depth-Pro per-object metric depth across {len(states)} clip(s)...", flush=True)
+        from opsis.grounded_sam2_detector import estimate_per_object_metric_depths
+        for st in states:
+            if st["tracks"]:
+                try:
+                    tb_map = {tr.track_id: {o.frame_idx: o.bbox_norm for o in (tr.observations or [])} for tr in st["tracks"]}
+                    dp = estimate_per_object_metric_depths(st["mp4"], tb_map, device="cuda", max_keyframes=3)
+                    if dp is not None:
+                        st["fx"], st["fy"], st["cx"], st["cy"], st["z_ref_mm"], st["per_obj_depths"] = dp
+                except Exception as e:
+                    print(f"  [!] DepthPro skipped for {st['clip_id']} ({e})", flush=True)
+        unload_depth_pro()
+
+    # ── PASS 4 (GPU Model 3 — VGGT-1B, loaded ONCE for all clips) ──
+    print(f"[BATCH PASS 4/8] Multi-View Orbit Inversion across {len(states)} clip(s)...", flush=True)
+    for st in states:
+        for idx_t, tr in enumerate(st["tracks"]):
+            t_crops = [v.crop_rgba for v in (tr.harvested_views or []) if v.crop_rgba is not None]
+            mv_res = estimate_multiview_orbit_geometry(t_crops, use_gpu=(use_gpu and idx_t == 0), focal_px=st["fx"])
+            st["track_mv_geom"][tr.track_id] = mv_res.to_dict()
+            if idx_t == 0:
+                st["primary_mv_geom_obj"] = mv_res
+    if use_gpu:
+        unload_multiview_models()
+
+    # ── PASS 5 (API/CPU — Multi-View VLM + Web Grounding + Global Scale Graph) ──
+    print(f"[BATCH PASS 5/8] Multi-View VLM Identification & Global Relative Metric Scale Graph...", flush=True)
+    identifier = VisualObjectIdentifier()
+    resolver = PhysicalSpecResolver(allow_web_lookup=True)
+    for st in states:
+        cid = st["clip_id"]
+        primary_tr = st["tracks"][0] if st["tracks"] else None
+        primary_crops = [v.crop_rgba for v in (primary_tr.harvested_views or []) if v.crop_rgba is not None] if primary_tr else []
+        vis_res = (
+            identifier.identify_from_multiview_crops(primary_crops, hint_label=cid, allow_web_lookup=True)
+            if len(primary_crops) >= 2 else None
+        ) or identifier.identify_and_ground(video_path=st["mp4"], hint_label=cid, allow_web_lookup=True)
+        vm = (vis_res or {}).get("visual_match") or {}
+        vlm_name = vm.get("identified_name") if vm.get("provider") != "catalog_fallback" else cid
+        vlm_dims = vm.get("estimated_dims_mm")
+        vlm_mass = vm.get("estimated_mass_g")
+        spec = resolver.resolve(vlm_name or cid, visual_dims_mm=vlm_dims)
+
+        dims = list(spec.dims_mm)
+        mass_g = float(vlm_mass) if (vlm_mass and ("vlm_dims" in spec.source or spec.source == "volumetric_density_estimate")) else float(spec.mass_g)
+        primary_scale_source = spec.source
+
+        if has_hands and primary_tr is not None:
+            z_primary = st["per_obj_depths"].get(primary_tr.track_id, st["z_ref_mm"] * 0.68)
+            pseudo_hand = [[[0.0, 0.0, z_primary] for _ in range(21)] for _ in range(st["n_frames"])]
+            dims, scale_info = arbitrate_metric_object_dims(
+                track=primary_tr, rh_3d=pseudo_hand, lh_3d=None,
+                fx=st["fx"], fy=st["fy"], img_w=st["w"], img_h=st["h"],
+                vlm_or_catalog_dims_mm=dims,
+            )
+            primary_scale_source = str(scale_info.get("source", primary_scale_source))
+            print(f"  [SCALE] {cid}: {dims} mm ({primary_scale_source})", flush=True)
+
+        scale_nodes: List[ScaleNodeInput] = []
+        for idx_t, tr in enumerate(st["tracks"]):
+            bboxes_by_frame = {obs.frame_idx: obs.bbox_norm for obs in (tr.observations or [])}
+            mv_ar = (st["track_mv_geom"].get(tr.track_id) or {}).get("estimated_aspect_ratios")
+            scale_nodes.append(ScaleNodeInput(
+                object_id=tr.track_id,
+                prior_dims_mm=dims if idx_t == 0 else list(tr.dims_mm),
+                prior_source=primary_scale_source if idx_t == 0 else "default",
+                prior_confidence=0.95 if idx_t == 0 else 0.25,
+                frame_bboxes_norm=bboxes_by_frame,
+                median_depth_mm=st["per_obj_depths"].get(tr.track_id, st["z_ref_mm"] * 0.68 if idx_t == 0 else None),
+                multiview_aspect_ratios=mv_ar,
+            ))
+        solved_scales, scale_graph_audit = solve_scene_relative_scales(
+            scale_nodes, img_w=st["w"], img_h=st["h"], fx=st["fx"], z_ref_mm=st["z_ref_mm"] * 0.68
+        )
+        for tr in st["tracks"]:
+            if tr.track_id in solved_scales:
+                tr.dims_mm = solved_scales[tr.track_id]
+        if primary_tr is not None and primary_tr.track_id in solved_scales:
+            dims = solved_scales[primary_tr.track_id]
+
+        st.update({
+            "primary_tr": primary_tr, "primary_crops": primary_crops,
+            "vm": vm, "spec": spec, "dims": dims, "mass_g": mass_g,
+            "scale_graph_audit": scale_graph_audit,
+            "obj_url_out": "", "out_obj": os.path.join(MODELS_DIR, f"{cid}_workpiece.obj"),
+            "collision_obj_path": None, "mesh_solver_used": "None (CPU discovery)",
+        })
+
+    # ── PASS 6 (GPU Model 4 — Hunyuan3D-2mini/2mv / SF3D, loaded ONCE for ALL clips) ──
+    if use_gpu:
+        print(f"[BATCH PASS 6/8] Single-pass 3D Mesh Reconstruction ({object_3d_plugin}) across {len(states)} clip(s)...", flush=True)
+        from opsis.object_3d_plugins import reconstruct_object_3d_multiview
+        for st in states:
+            if not (st["primary_tr"] and st["primary_crops"]):
+                continue
+            try:
+                ordered_crops = (
+                    order_crops_for_six_face_baking(st["primary_crops"], st["primary_mv_geom_obj"])
+                    if st["primary_mv_geom_obj"] is not None else st["primary_crops"]
+                )
+                valid_ordered = [c for c in ordered_crops if c is not None] or st["primary_crops"]
+                built_obj, backend_used = reconstruct_object_3d_multiview(
+                    crops_rgba=valid_ordered,
+                    target_dims_mm=st["dims"],
+                    out_obj_path=st["out_obj"],
+                    object_name=st["spec"].name,
+                    plugin_mode=object_3d_plugin,
+                    allow_silhouette_fallback=True,
+                )
+                st["mesh_solver_used"] = backend_used or object_3d_plugin
+                if built_obj and os.path.isfile(st["out_obj"]):
+                    bake_multiview_texture_onto_obj(st["out_obj"], valid_ordered, st["dims"], out_obj_path=st["out_obj"])
+                    mv_tag = st["primary_mv_geom_obj"].backend if st["primary_mv_geom_obj"] else "multiview"
+                    st["mesh_solver_used"] = f"{st['mesh_solver_used']} + {mv_tag} 6-Face Bake ({len(st['primary_crops'])} views)"
+                    st["obj_url_out"] = f"/data/models/{st['clip_id']}_workpiece.obj"
+                    st["collision_obj_path"] = export_coacd_collision_parts(st["out_obj"])
+            except Exception as e:
+                print(f"  [!] 3D reconstruction failed for {st['clip_id']}: {e}", flush=True)
+        unload_3d_plugins()
+
+    # ── PASS 7 (GPU Model 5 — Florence-2 Multi-Object Registry, loaded ONCE) ──
+    print(f"[BATCH PASS 7/8] Multi-Object Scene Registry across {len(states)} clip(s)...", flush=True)
+    registry_builder = DynamicSceneObjectRegistry(allow_web_lookup=True)
     shot_tracks: List[Dict] = []
     results: List[Dict] = []
+    for st in states:
+        cid = st["clip_id"]
+        fps, n_frames, w, h = st["fps"], st["n_frames"], st["w"], st["h"]
+        fx, fy, cx, cy, z_ref_mm = st["fx"], st["fy"], st["cx"], st["cy"], st["z_ref_mm"]
+        primary_tr = st["primary_tr"]
+        spec, dims, mass_g, vm = st["spec"], st["dims"], st["mass_g"], st["vm"]
 
-    for mp4 in mp4_paths:
-        res = extract_objects_from_shot(
-            mp4_path=mp4,
-            has_hands=has_hands,
-            use_gpu=use_gpu,
+        registry_records = registry_builder.build_registry(
+            video_path=st["mp4"], fps=fps, n_frames=n_frames,
+            primary_name=spec.name, primary_dims_mm=dims, primary_mass_g=mass_g,
+            primary_material=spec.material, primary_obj_url=st["obj_url_out"] or None,
+            rh_3d=[[[0.0, 0.0, 0.0]] * 21 for _ in range(n_frames)],
+            lh_3d=[[[0.0, 0.0, 0.0]] * 21 for _ in range(n_frames)],
+            rh_2d=[[[-1.0, -1.0]] * 21 for _ in range(n_frames)],
+            lh_2d=[[[-1.0, -1.0]] * 21 for _ in range(n_frames)],
+            grasp_summary={"primary_holder": "RH" if has_hands else "TABLETOP"},
+            visual_match=vm if vm else None,
+            clip_id=cid, models_dir=MODELS_DIR,
+            reconstruct_secondary_3d=bool(use_gpu),
             object_3d_plugin=object_3d_plugin,
         )
-        shot_tracks.append({"shot_id": res["clip_id"], "mp4_path": mp4, "tracks": res["tracks"]})
-        results.append({k: v for k, v in res.items() if k != "tracks"})
+        scene_objects_full = []
+        for idx_r, r in enumerate(registry_records):
+            d = r.to_full_dict()
+            d["mesh_solver"] = st["mesh_solver_used"] if idx_r == 0 else (f"{object_3d_plugin} (SAM-2)" if d.get("obj_url") else d.get("provider", "florence2+gemini_vision"))
+            if idx_r == 0 and primary_tr is not None:
+                d["frame_appear"] = int(primary_tr.frame_appear)
+                d["frame_disappear"] = int(primary_tr.frame_disappear)
+                d["t_appear_sec"] = round(primary_tr.frame_appear / max(fps, 1.0), 2)
+                d["t_disappear_sec"] = round(primary_tr.frame_disappear / max(fps, 1.0), 2)
+            scene_objects_full.append(d)
 
+        z_obj_mm = float(st["per_obj_depths"].get(primary_tr.track_id, z_ref_mm * 0.65)) if primary_tr else float(z_ref_mm * 0.65)
+        kf_pos: Dict[int, List[float]] = {}
+        if primary_tr and primary_tr.observations:
+            for obs in primary_tr.observations:
+                u_px = 0.5 * (obs.bbox_norm[0] + obs.bbox_norm[2]) * w
+                v_px = 0.5 * (obs.bbox_norm[1] + obs.bbox_norm[3]) * h
+                kf_pos[int(obs.frame_idx)] = [
+                    round((u_px - cx) * z_obj_mm / max(fx, 1.0), 2),
+                    round(-(v_px - cy) * z_obj_mm / max(fy, 1.0), 2),
+                    round(z_obj_mm, 2),
+                ]
+        sorted_kfs = sorted(kf_pos.keys())
+        frames = []
+        for i in range(n_frames):
+            if not sorted_kfs:
+                pos_i = [0.0, 0.0, round(z_obj_mm, 2)]
+            elif i <= sorted_kfs[0]:
+                pos_i = kf_pos[sorted_kfs[0]]
+            elif i >= sorted_kfs[-1]:
+                pos_i = kf_pos[sorted_kfs[-1]]
+            else:
+                lo = max(k for k in sorted_kfs if k <= i)
+                hi = min(k for k in sorted_kfs if k >= i)
+                if lo == hi:
+                    pos_i = kf_pos[lo]
+                else:
+                    alpha_t = (i - lo) / float(hi - lo)
+                    pos_i = [round((1.0 - alpha_t) * kf_pos[lo][k] + alpha_t * kf_pos[hi][k], 2) for k in range(3)]
+            frames.append({"t": round(i / max(fps, 1.0), 4), "workpiece_pos": pos_i, "workpiece_quat": [0.0, 0.0, 0.0, 1.0]})
+
+        yield_audit = audit_reconstructed_object_3d(
+            obj_path=st["out_obj"] if (st["obj_url_out"] and os.path.isfile(st["out_obj"])) else None,
+            target_dims_mm=dims,
+            multiview_coverage=st["primary_mv_geom_obj"].coverage_score if st["primary_mv_geom_obj"] else 0.0,
+            reference_crop_rgba=st["primary_crops"][0] if st["primary_crops"] else None,
+        )
+        traj = {
+            "clip_id": cid, "engine": "Opsis", "has_hands": has_hands, "youtube_url": "",
+            "fps": round(fps, 2), "workpiece_name": spec.name,
+            "workpiece_dims_mm": {"width": dims[0], "depth": dims[1], "height": dims[2]},
+            "workpiece_physics": {"estimated_mass_g": round(mass_g, 1)},
+            "camera_intrinsics": {"fx": round(fx, 2), "fy": round(fy, 2), "cx": round(cx, 2), "cy": round(cy, 2)},
+            "camera_three": {"position": [0.0, 0.0, round(z_ref_mm, 1)], "target": [0.0, 0.0, 0.0], "fov_y_deg": 42.0},
+            "visual_object_id": vm if vm else None, "physical_spec": spec.to_dict(),
+            "multiview_geometry": st["track_mv_geom"], "scale_graph_audit": st["scale_graph_audit"],
+            "sota_bricks_used": {
+                "execution_mode": "staged_batch_load_once",
+                "segmentation_matting": st["seg_backend"],
+                "multiview_inversion": st["primary_mv_geom_obj"].backend if st["primary_mv_geom_obj"] else "single_view",
+                "metric_scale_graph": "log_linear_covisibility_wls",
+                "per_object_depth": "depth_pro_multi_kf" if st["per_obj_depths"] else "pinhole_reference",
+                "mesh_3d_solver": st["mesh_solver_used"],
+                "collision_coacd": os.path.basename(st["collision_obj_path"]) if st["collision_obj_path"] else None,
+                "hoi_contact_refiner": "easyhoi_hold_contact_sdf (available)" if has_hands else "disabled (no_hands)",
+            },
+            "scene_objects": scene_objects_full, "obj_url": st["obj_url_out"] or None,
+            "yield_audit": yield_audit, "frames": frames,
+        }
+        traj_path = os.path.join(PROCESSED_DIR, f"{cid}_trajectory.json")
+        with open(traj_path, "w", encoding="utf-8") as f:
+            json.dump(traj, f)
+
+        meta_path = os.path.join(CLIPS_DIR, f"{cid}.json")
+        meta_obj = {
+            "id": cid, "clip_id": cid, "video_url": f"/data/clips/{os.path.basename(st['mp4'])}",
+            "source_url": "", "workpiece": spec.name, "has_hands": has_hands,
+            "duration_sec": st["dur_sec"], "fps": round(fps, 2), "total_frames": n_frames,
+            "obj_url": st["obj_url_out"], "yield_audit": yield_audit,
+        }
+        with open(meta_path, "w", encoding="utf-8") as mf:
+            json.dump(meta_obj, mf, indent=2)
+
+        shot_tracks.append({"shot_id": cid, "mp4_path": st["mp4"], "tracks": st["tracks"]})
+        results.append({
+            "clip_id": cid, "trajectory_path": traj_path, "obj_url": st["obj_url_out"],
+            "mesh_solver": st["mesh_solver_used"], "num_objects": len(scene_objects_full),
+        })
+    if use_gpu:
+        unload_florence2()
+        unload_3d_plugins()
+
+    # ── PASS 8 (GPU Model 6 — DINOv2 Cross-Cut Re-ID, loaded ONCE) ──
+    print(f"[BATCH PASS 8/8] Cross-Cut Multimodal Re-ID across {len(states)} clip(s)...", flush=True)
     global_objects, reid_backend = reidentify_objects_multimodal(shot_tracks, use_gpu=use_gpu)
+    if use_gpu:
+        unload_dinov2()
+
     manifest = {
         "engine": "Opsis Video-to-3D-Object",
+        "execution_mode": "staged_batch_load_once",
         "has_hands": has_hands,
         "object_3d_plugin": object_3d_plugin,
         "reid_backend": reid_backend,

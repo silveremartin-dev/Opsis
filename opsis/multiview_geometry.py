@@ -107,11 +107,34 @@ def _rot_to_azimuth_elevation(R: np.ndarray) -> Tuple[float, float]:
     return az, el
 
 
+_VGGT_MODEL = None
+_VGGT_FAILED = False
+
+
+def unload_multiview_models() -> None:
+    """Releases cached VGGT-1B model from GPU & CPU RAM between staged batch passes."""
+    global _VGGT_MODEL
+    if _VGGT_MODEL is not None:
+        del _VGGT_MODEL
+        _VGGT_MODEL = None
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _try_vggt_gpu(crops_rgba: Sequence[np.ndarray]) -> Optional[MultiViewGeometryResult]:
     """
     SOTA Brick: Meta/Oxford VGGT-1B (`vggt.models.vggt.VGGT`, CVPR 2025).
-    Feed-forward multi-view camera pose + 3D pointmap prediction from masked object crops.
+    Loaded ONCE and reused across all tracks/clips until `unload_multiview_models()`.
     """
+    global _VGGT_MODEL, _VGGT_FAILED
+    if _VGGT_FAILED:
+        return None
     try:
         import torch
         if not torch.cuda.is_available() or len(crops_rgba) < 2:
@@ -121,8 +144,10 @@ def _try_vggt_gpu(crops_rgba: Sequence[np.ndarray]) -> Optional[MultiViewGeometr
 
         device = "cuda"
         dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-        model = VGGT.from_pretrained("facebook/VGGT-1B").to(device)
-        model.eval()
+        if _VGGT_MODEL is None:
+            print("  [MultiView:VGGT-1B] Loading facebook/VGGT-1B ONCE on CUDA GPU...", flush=True)
+            _VGGT_MODEL = VGGT.from_pretrained("facebook/VGGT-1B").to(device)
+            _VGGT_MODEL.eval()
 
         # Prepare [1, S, 3, 518, 518] normalized tensor on white background
         imgs = []
@@ -135,8 +160,8 @@ def _try_vggt_gpu(crops_rgba: Sequence[np.ndarray]) -> Optional[MultiViewGeometr
             imgs.append(np.transpose(resized, (2, 0, 1)))
         batch = torch.from_numpy(np.stack(imgs, axis=0)).unsqueeze(0).to(device=device, dtype=torch.float32)
 
-        with torch.no_grad(), torch.cuda.amp.autocast(dtype=dtype):
-            preds = model(batch)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype):
+            preds = _VGGT_MODEL(batch)
             extri, _ = pose_encoding_to_extri_intri(preds["pose_enc"], batch.shape[-2:])
 
         extri_np = extri[0].float().cpu().numpy()  # (S, 3, 4)
@@ -172,7 +197,7 @@ def _try_vggt_gpu(crops_rgba: Sequence[np.ndarray]) -> Optional[MultiViewGeometr
                 ext = np.maximum(hi - lo, 1e-4)
                 aspect = (ext / ext[0]).tolist()
 
-        del model, batch, preds
+        del batch, preds
         torch.cuda.empty_cache()
 
         distinct_faces = len({vp.assigned_face for vp in view_poses})
@@ -187,6 +212,7 @@ def _try_vggt_gpu(crops_rgba: Sequence[np.ndarray]) -> Optional[MultiViewGeometr
             view_poses=view_poses,
         )
     except Exception:
+        _VGGT_FAILED = True
         return None
 
 

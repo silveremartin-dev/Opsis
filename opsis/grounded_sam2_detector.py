@@ -93,9 +93,6 @@ def detect_object_box_grounding_dino(
                     if best_res is None or sc > best_res[2]:
                         best_res = (int(f_idx), box, round(sc, 3))
         cap.release()
-        del model, processor
-        import gc
-        gc.collect()
         if dev == "cuda":
             torch.cuda.empty_cache()
         if best_res is not None:
@@ -110,14 +107,37 @@ def detect_object_box_grounding_dino(
         return None
 
 
+_DEPTH_PRO_MODEL = None
+_DEPTH_PRO_PROC = None
+_DEPTH_PRO_DEV = None
 _DEPTH_PRO_FAILED = False
 
 
+def unload_depth_pro() -> None:
+    """Releases cached Depth-Pro model from GPU & CPU RAM between staged batch passes."""
+    global _DEPTH_PRO_MODEL, _DEPTH_PRO_PROC, _DEPTH_PRO_DEV
+    if _DEPTH_PRO_MODEL is not None:
+        del _DEPTH_PRO_MODEL
+        _DEPTH_PRO_MODEL = None
+    _DEPTH_PRO_PROC = None
+    _DEPTH_PRO_DEV = None
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _load_depth_pro(device: str = "cuda"):
-    """Loads Apple `apple/DepthPro-hf` with safe processor selection and failure caching."""
-    global _DEPTH_PRO_FAILED
+    """Loads Apple `apple/DepthPro-hf` ONCE and caches it until `unload_depth_pro()`."""
+    global _DEPTH_PRO_MODEL, _DEPTH_PRO_PROC, _DEPTH_PRO_DEV, _DEPTH_PRO_FAILED
     if _DEPTH_PRO_FAILED:
         return None, None, None
+    if _DEPTH_PRO_MODEL is not None and _DEPTH_PRO_PROC is not None:
+        return _DEPTH_PRO_PROC, _DEPTH_PRO_MODEL, _DEPTH_PRO_DEV
     import torch
     if device == "cuda" and not torch.cuda.is_available():
         return None, None, None
@@ -129,10 +149,12 @@ def _load_depth_pro(device: str = "cuda"):
         from transformers import DepthProImageProcessorFast as _DPProc
 
     model_id = "apple/DepthPro-hf"
-    processor = _DPProc.from_pretrained(model_id)
-    model = DepthProForDepthEstimation.from_pretrained(model_id).to(dev)
-    model.eval()
-    return processor, model, dev
+    print(f"  [Depth-Pro] Loading {model_id} ONCE on {dev}...", flush=True)
+    _DEPTH_PRO_PROC = _DPProc.from_pretrained(model_id)
+    _DEPTH_PRO_MODEL = DepthProForDepthEstimation.from_pretrained(model_id).to(dev)
+    _DEPTH_PRO_MODEL.eval()
+    _DEPTH_PRO_DEV = dev
+    return _DEPTH_PRO_PROC, _DEPTH_PRO_MODEL, _DEPTH_PRO_DEV
 
 
 def estimate_metric_intrinsics_depth_pro(
@@ -169,9 +191,7 @@ def estimate_metric_intrinsics_depth_pro(
         post = processor.post_process_depth_estimation(outputs, target_sizes=[(h, w)])[0]
         depth_m = post["predicted_depth"].detach().cpu().numpy()
         focal_px = float(post["focal_length"].detach().cpu().item())
-        del model, processor, inputs, outputs
-        import gc
-        gc.collect()
+        del inputs, outputs
         if dev == "cuda":
             torch.cuda.empty_cache()
 
@@ -259,9 +279,6 @@ def estimate_per_object_metric_depths(
                     obj_depths[tid].append(z_obj)
 
         cap.release()
-        del model, processor
-        import gc
-        gc.collect()
         if dev == "cuda":
             torch.cuda.empty_cache()
 

@@ -35,6 +35,21 @@ _SF3D_BACKEND = None
 _SF3D_FAILED = False
 
 
+def unload_3d_plugins() -> None:
+    """Releases all cached 3D generator pipelines (Hunyuan3D-2mv/2mini, SF3D, TripoSG) from GPU/CPU RAM."""
+    global _HY3D_MV_PIPE, _SF3D_MODEL, _TRIPOSG_PIPE
+    for name in ("_HY3D_MV_PIPE", "_SF3D_MODEL", "_TRIPOSG_PIPE"):
+        if globals().get(name) is not None:
+            globals()[name] = None
+    try:
+        import opsis.object_mesh_3d_gen as _mgen
+        if getattr(_mgen, "_HUNYUAN_PIPE", None) is not None:
+            _mgen._HUNYUAN_PIPE = None
+    except Exception:
+        pass
+    _free_gpu_memory()
+
+
 def _free_gpu_memory() -> None:
     gc.collect()
     try:
