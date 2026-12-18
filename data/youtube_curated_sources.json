@@ -1,0 +1,116 @@
+{
+  "description": "Curated fixed-camera, bare-hand tabletop manipulation YouTube sources for automated Praxis GPU batch ingestion and retraining.",
+  "schema_version": "1.0",
+  "videos": [
+    {
+      "id": "lpl_dropkey_cylinder",
+      "url": "https://www.youtube.com/watch?v=RRunwAI7N5Q",
+      "channel": "LockPickingLawyer",
+      "workpiece": "Drop Key Rim Cylinder",
+      "dims_mm": [35.0, 35.0, 42.0],
+      "mass_g": 47.0,
+      "category": "bimanual_precision_grasp",
+      "notes": "Clean fixed-camera tabletop bimanual manipulation of a cylindrical lock and hinged drop-key."
+    },
+    {
+      "id": "lpl_masterlock_no3",
+      "url": "https://www.youtube.com/watch?v=uOO8yA2eU7M",
+      "channel": "LockPickingLawyer",
+      "workpiece": "Master Lock No. 3 Padlock",
+      "dims_mm": [40.0, 22.0, 50.0],
+      "mass_g": 195.0,
+      "category": "bimanual_tool_insertion",
+      "notes": "Fixed tabletop camera, bare hands, clear rigid padlock body and keyway insertion."
+    },
+    {
+      "id": "lpl_abus_80ti40",
+      "url": "https://www.youtube.com/watch?v=ayh9W1xz8EE",
+      "channel": "LockPickingLawyer",
+      "workpiece": "Abus 80TI/40 Titalium Padlock",
+      "dims_mm": [40.0, 20.0, 48.0],
+      "mass_g": 175.0,
+      "category": "bimanual_key_rotation",
+      "notes": "High-contrast tabletop demonstration with clear grasping, key insertion, and shackle release."
+    },
+    {
+      "id": "lpl_american_lock_1100",
+      "url": "https://www.youtube.com/watch?v=StZCIDBKI-A",
+      "channel": "LockPickingLawyer",
+      "workpiece": "American Lock 1100 Padlock",
+      "dims_mm": [44.0, 19.0, 45.0],
+      "mass_g": 140.0,
+      "category": "bimanual_disassembly",
+      "notes": "Extended tabletop bimanual grasping and precision disassembly with rigid metallic parts."
+    },
+    {
+      "id": "ifixit_dualsense_teardown",
+      "url": "https://www.youtube.com/watch?v=6K_jcXrtrx8",
+      "channel": "iFixit",
+      "workpiece": "PS5 DualSense Controller",
+      "dims_mm": [160.0, 66.0, 106.0],
+      "mass_g": 280.0,
+      "category": "tool_assisted_manipulation",
+      "notes": "Overhead tabletop workspace with screwdriver engagement and rigid housing manipulation."
+    },
+    {
+      "id": "diy_rigid_containers",
+      "url": "https://www.youtube.com/watch?v=mA3QtWz7RMQ",
+      "channel": "Creative DIY",
+      "workpiece": "WD-40 Spray Can & Rigid Container",
+      "dims_mm": [66.0, 66.0, 200.0],
+      "mass_g": 380.0,
+      "category": "power_wrap_cylindrical",
+      "notes": "Gross manual cylindrical power grasps on aerosol cans and rigid workshop containers."
+    },
+    {
+      "id": "pov_gan_rubiks_cube",
+      "url": "https://www.youtube.com/watch?v=abSP6_MrS-M",
+      "channel": "SpeedCube POV",
+      "workpiece": "GAN 3x3 Speedcube",
+      "dims_mm": [56.0, 56.0, 56.0],
+      "mass_g": 74.0,
+      "category": "bimanual_dexterous_rotation",
+      "notes": "First-person POV bimanual dexterous rotation of a rigid 56mm speedcube."
+    },
+    {
+      "id": "ifixit_joycon_teardown",
+      "url": "https://www.youtube.com/watch?v=fTK4INVleko",
+      "channel": "Electronics Repair",
+      "workpiece": "Nintendo Switch Joy-Con",
+      "dims_mm": [36.0, 14.0, 102.0],
+      "mass_g": 49.0,
+      "category": "tool_assisted_manipulation",
+      "notes": "Overhead tabletop precision electronics manipulation with screwdriver and rigid housing."
+    },
+    {
+      "id": "asmr_mechanical_keyboard",
+      "url": "https://www.youtube.com/watch?v=oMihSMgndEQ",
+      "channel": "Custom Keyboards",
+      "workpiece": "Custom 75% Mechanical Keyboard",
+      "dims_mm": [315.0, 140.0, 32.0],
+      "mass_g": 980.0,
+      "category": "bimanual_assembly",
+      "notes": "Top-down desk bimanual assembly of rigid aluminum keyboard chassis and keycaps."
+    },
+    {
+      "id": "victorinox_swiss_army_knife",
+      "url": "https://www.youtube.com/watch?v=KMZAdG07tCQ",
+      "channel": "EDC Tabletop",
+      "workpiece": "Victorinox Swiss Army Knife",
+      "dims_mm": [91.0, 26.0, 18.0],
+      "mass_g": 82.0,
+      "category": "bimanual_articulated_tool",
+      "notes": "Fixed overhead tabletop bimanual grasping and hinged tool deployment."
+    },
+    {
+      "id": "bodum_pour_over_carafe",
+      "url": "https://www.youtube.com/watch?v=uIwm_mJ6HU8",
+      "channel": "Coffee Tabletop",
+      "workpiece": "Bodum Pour-Over Glass Carafe",
+      "dims_mm": [120.0, 120.0, 215.0],
+      "mass_g": 410.0,
+      "category": "power_wrap_cylindrical",
+      "notes": "Tabletop cylindrical power grasp and pouring preparation with rigid glass carafe."
+    }
+  ]
+}

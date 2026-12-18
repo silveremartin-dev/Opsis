@@ -1,0 +1,114 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Scratch / Spike temporary files
+scratch/
+scratch/*
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Environment variables & secrets (NEVER commit API keys!)
+bin/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+google-credentials*.json
+
+# Data and large model checkpoints (local cache only)
+data/raw/*
+!data/raw/.gitkeep
+data/benchmarks/
+data/models/ycb/
+data/models/*.task
+data/clips/*
+!data/clips/.gitkeep
+!data/clips/*.json
+data/clips/dexycb_real_*
+data/processed/*
+!data/processed/.gitkeep
+!data/processed/*.json
+data/processed/dexycb_real_*
+data/processed/lerobot_dexycb_dataset/
+data/processed/lerobot_youtube_dataset/
+data/processed/dexycb_10x_shards/
+data/clips/yt_*
+data/processed/yt_*
+data/models/yt_*
+models/
+_DATA/
+*.pth
+*.pt
+!data/models/praxis_3d_lifter.pt
+*.onnx
+*.bin
+*.h5
+*.task
+*.ckpt
+*.pkl
+*.npz
+
+# Temporary images and test outputs in root
+/*.jpg
+/*.png
+/*.obj
+
+# Video and large assets
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.tar
+*.tar.gz
+*.zip
+
+# Logs and outputs
+logs/
+*.log
+rerun_recordings/
+*.rrd
+
+# IDE / Editor folders
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS specific
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store

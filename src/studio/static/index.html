@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Opsis Studio — Monocular Video-to-3D Object Extractor</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/OBJLoader.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #060913;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      height: 52px;
+      background: #0b1120;
+      border-bottom: 1px solid #1e293b;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .logo-badge {
+      width: 30px; height: 30px; border-radius: 7px;
+      background: linear-gradient(135deg, #0ea5e9, #6366f1);
+      color: #fff; font-weight: 900; font-size: 16px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .header-title { font-size: 14px; font-weight: 800; letter-spacing: 0.6px; color: #f8fafc; }
+    .header-sub { font-size: 10px; color: #64748b; }
+    .btn {
+      background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+      border-radius: 5px; padding: 5px 10px; font-size: 11px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+      text-decoration: none;
+    }
+    .btn:hover { background: #273549; border-color: #475569; }
+    .btn-primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .btn-primary:hover { background: #0369a1; }
+    .btn-success { background: #059669; border-color: #10b981; color: #fff; }
+    select {
+      background: #070b14; color: #38bdf8; border: 1px solid #334155;
+      border-radius: 5px; padding: 5px 8px; font-size: 11px; font-weight: 600;
+    }
+    main {
+      flex: 1; display: grid; grid-template-columns: 400px 1fr 310px;
+      min-height: 0; overflow: hidden;
+    }
+    .col-left, .col-right {
+      background: #0b1120; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    }
+    .col-left { border-right: 1px solid #1e293b; }
+    .col-right { border-left: 1px solid #1e293b; }
+    .col-center { position: relative; background: #060913; min-width: 0; min-height: 0; }
+    #webglContainer { width: 100%; height: 100%; position: relative; }
+    .tabs-header {
+      display: flex; border-bottom: 1px solid #1e293b; background: #070b14; flex-shrink: 0;
+    }
+    .tab-btn {
+      flex: 1; padding: 9px 6px; font-size: 11px; font-weight: 700; color: #94a3b8;
+      background: transparent; border: none; border-bottom: 2px solid transparent; cursor: pointer;
+    }
+    .tab-btn.active { color: #38bdf8; border-bottom-color: #38bdf8; background: #0b1120; }
+    .tab-panel {
+      flex: 1; min-height: 0; overflow-y: auto; padding: 10px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card {
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 7px;
+      padding: 10px; display: flex; flex-direction: column; gap: 7px;
+    }
+    .card-title {
+      font-size: 11px; font-weight: 800; color: #38bdf8; text-transform: uppercase;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .meta-row {
+      display: flex; justify-content: space-between; gap: 8px; font-size: 10.5px;
+      color: #94a3b8; font-family: monospace;
+    }
+    .meta-val { color: #e2e8f0; text-align: right; word-break: break-word; }
+    .video-wrap {
+      position: relative; background: #000; border-radius: 6px; overflow: hidden;
+      border: 1px solid #1e293b; aspect-ratio: 16/9;
+    }
+    video { width: 100%; height: 100%; object-fit: contain; display: block; }
+    #videoOverlayCanvas {
+      position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+    }
+    .canvas-tools {
+      position: absolute; top: 10px; left: 10px; z-index: 20;
+      display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: rgba(15, 23, 42, 0.9); border: 1px solid #334155;
+      border-radius: 5px; padding: 4px 8px; font-size: 10px; font-weight: 600; cursor: pointer;
+    }
+    .quarantine-card {
+      background: #14080b; border: 1px solid #7f1d1d; border-radius: 6px;
+      padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+    }
+    .quarantine-card:hover { border-color: #ef4444; background: #1f0a0e; }
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.8);
+      z-index: 3000; align-items: center; justify-content: center;
+    }
+    .modal-box {
+      background: #0b1120; border: 1px solid #334155; border-radius: 10px;
+      padding: 16px; width: 640px; max-width: 92vw; max-height: 85vh; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div style="display:flex; align-items:center; gap:10px;">
+      <div class="logo-badge">O</div>
+      <div>
+        <div class="header-title">OPSIS STUDIO</div>
+        <div class="header-sub">Monocular Video-to-3D Object Discovery &amp; Metric Scanner</div>
+      </div>
+    </div>
+
+    <div style="display:flex; align-items:center; gap:8px;">
+      <button id="btnPrevClip" class="btn" title="Previous clip">◀</button>
+      <button id="btnNextClip" class="btn" title="Next clip">▶</button>
+      <select id="clipSelect" style="width:340px;"><option value="">Loading clips...</option></select>
+      <a id="headerYoutubeLink" href="#" target="_blank" rel="noopener noreferrer" class="btn" style="display:none; background:#7f1d1d; border-color:#ef4444; color:#fecaca;">▶ YouTube</a>
+      <label class="pill" style="border-color:#0284c7; color:#7dd3fc;" title="When checked, Opsis masks out human hands and uses the adult palm (86 mm) as a metric scale ruler. Uncheck for hand-free turntable / camera-orbit videos.">
+        <input type="checkbox" id="chkHasHands" checked style="accent-color:#38bdf8; cursor:pointer;">
+        <span>Video contains hands</span>
+      </label>
+    </div>
+
+    <div style="display:flex; align-items:center; gap:8px; position:relative;">
+      <div style="position:relative;">
+        <button id="btnQuarantineDropdown" class="btn" style="border-color:#7f1d1d; color:#fca5a5;">
+          <span>Quarantine</span>
+          <span id="quarantineCountBadge" style="background:#991b1b; color:#fecaca; padding:0 5px; border-radius:999px; font-size:9px;">0</span>
+          <span>▾</span>
+        </button>
+        <div id="quarantineDropdownMenu" style="display:none; position:absolute; right:0; top:calc(100% + 6px); width:380px; max-height:70vh; overflow-y:auto; background:#0b1120; border:1px solid #7f1d1d; border-radius:8px; padding:10px; box-shadow:0 16px 40px rgba(0,0,0,0.8); z-index:2000; flex-direction:column; gap:8px;">
+          <div style="font-size:11px; font-weight:800; color:#fca5a5; text-transform:uppercase;">Global Quarantined Clips</div>
+          <div id="quarantineList" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+      </div>
+      <button id="btnOpenHelpModal" class="btn" style="border-color:#0891b2; color:#38bdf8;">? Help &amp; About</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- LEFT PANE: Video & Objects | Scene & Cuts | Object Infos -->
+    <section class="col-left">
+      <div class="tabs-header">
+        <button id="tabLeftVideoBtn" class="tab-btn active">Video &amp; Objects</button>
+        <button id="tabLeftSceneBtn" class="tab-btn">Scene &amp; Cuts</button>
+        <button id="tabLeftObjectsBtn" class="tab-btn">Object Infos</button>
+      </div>
+
+      <!-- Tab 1: Video Player & 2D Object Overlay -->
+      <div id="panelLeftVideo" class="tab-panel">
+        <div class="video-wrap">
+          <video id="videoPlayer" playsinline muted></video>
+          <canvas id="videoOverlayCanvas"></canvas>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          <div style="display:flex; justify-content:space-between; font-family:monospace; font-size:10px; color:#94a3b8;">
+            <span id="timeCurrent">00:00.00</span>
+            <span id="frameCounterBadge">Frame: 0 / 0</span>
+            <span id="timeDuration">00:00.00</span>
+          </div>
+          <input type="range" id="timeScrubber" min="0" max="10" step="0.01" value="0" style="width:100%;">
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button id="btnPrevFrame" class="btn">-1f</button>
+            <button id="btnPlayPause" class="btn btn-primary">▶ Play</button>
+            <button id="btnNextFrame" class="btn">+1f</button>
+            <button id="btnRunDiscover" class="btn btn-success" style="margin-left:auto;" title="Run Opsis Stage 1-2 multi-object discovery respecting the 'Video contains hands' setting">🔍 Scan Objects</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Live Discovery Tracks</span><span id="discoverModeBadge" style="font-size:9px; color:#34d399;">Hands: ON</span></div>
+          <div id="discoverTracksList" style="font-size:10px; font-family:monospace; color:#94a3b8;">Click "Scan Objects" to run full-clip multi-object discovery &amp; multi-angle crop harvesting.</div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Scene & Cuts -->
+      <div id="panelLeftScene" class="tab-panel" style="display:none;">
+        <div class="card">
+          <div class="card-title"><span>Clip &amp; Shot Continuity</span></div>
+          <div class="meta-row"><span>Source Video:</span><span id="lblParentVideo" class="meta-val">—</span></div>
+          <div class="meta-row"><span>Primary Object:</span><span id="lblWorkpiece" class="meta-val" style="color:#38bdf8;">—</span></div>
+          <div class="meta-row"><span>Hands Mode:</span><span id="lblHandsMode" class="meta-val">—</span></div>
+          <div class="meta-row"><span>Shot Continuity:</span><span id="lblShotAudit" class="meta-val" style="color:#34d399;">—</span></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Multi-Cut Philosophy</span></div>
+          <div style="font-size:10.5px; color:#cbd5e1; line-height:1.45;">
+            A raw YouTube video containing hard cuts is treated as an ordered sequence of <strong>0-cut shots</strong>. Opsis extracts objects from each continuous shot independently, then re-identifies matching objects across cuts using visual + VLM descriptors.
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Object Infos (Interactive 3D Previews) -->
+      <div id="panelLeftObjects" class="tab-panel" style="display:none;">
+        <div class="card" style="border-color:#0e7490;">
+          <div class="card-title">
+            <span>Extracted 3D Objects</span>
+            <span style="font-size:8.5px; color:#94a3b8;">Drag: Rotate · Wheel: Zoom · Right: Pan · DblClick: Reset</span>
+          </div>
+          <div id="visualObjectsList" style="display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CENTER PANE: 3D Object Viewport -->
+    <section class="col-center">
+      <div id="webglContainer">
+        <div class="canvas-tools">
+          <label class="pill" style="border-color:#38bdf8; color:#7dd3fc;">
+            <input type="checkbox" id="chkShowObjects" checked style="accent-color:#38bdf8;">
+            <span>3D Objects</span>
+          </label>
+          <label class="pill" style="border-color:#a78bfa; color:#ddd6fe;">
+            <input type="checkbox" id="chkShowLabels" checked style="accent-color:#a78bfa;">
+            <span>3D Labels</span>
+          </label>
+          <span class="pill" style="cursor:default; color:#94a3b8;">Double-click canvas to reset camera</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANE: 3D Export & Scale Audit -->
+    <section class="col-right">
+      <div class="tabs-header">
+        <button class="tab-btn active">3D Export &amp; Scale</button>
+      </div>
+      <div class="tab-panel">
+        <div class="card">
+          <div class="card-title"><span>Metric Scale &amp; Physical Spec</span></div>
+          <div class="meta-row"><span>Identified Name:</span><span id="lblIdName" class="meta-val" style="color:#38bdf8;">—</span></div>
+          <div class="meta-row"><span>VLM Provider:</span><span id="lblIdProv" class="meta-val">—</span></div>
+          <div class="meta-row"><span>Dimensions (mm):</span><span id="lblDims" class="meta-val" style="color:#fbbf24;">—</span></div>
+          <div class="meta-row"><span>Estimated Mass:</span><span id="lblMass" class="meta-val" style="color:#34d399;">—</span></div>
+          <div class="meta-row"><span>3D Engine:</span><span class="meta-val">Hunyuan3D-2mini (SF3D fallback)</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Export 3D Assets</span></div>
+          <div style="font-size:10.5px; color:#94a3b8; line-height:1.4;">
+            Download all reconstructed 3D meshes (<code>.obj</code>, <code>.mtl</code>, multi-view <code>.png</code> texture atlas) and full object metadata for this clip.
+          </div>
+          <a id="btnExportZip" href="#" class="btn btn-primary" style="justify-content:center; padding:8px;">
+            ⬇ Download 3D Objects Bundle (.zip)
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- HELP MODAL -->
+  <div id="helpModal" class="modal-backdrop">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #334155; padding-bottom:8px;">
+        <span style="font-size:14px; font-weight:800; color:#38bdf8;">OPSIS STUDIO — Autonomous Video-to-3D Object Engine</span>
+        <button id="btnCloseHelpModal" style="background:none; border:none; color:#94a3b8; font-size:18px; cursor:pointer;">&times;</button>
+      </div>
+      <div style="font-size:11.5px; color:#cbd5e1; line-height:1.5; display:flex; flex-direction:column; gap:8px;">
+        <p><strong>Opsis</strong> is the standalone visual object discovery and 3D reconstruction companion to <strong>Praxis</strong>. Given any monocular video (YouTube URL or local MP4), Opsis:</p>
+        <ol style="padding-left:18px; display:flex; flex-direction:column; gap:4px;">
+          <li>Splits multi-cut videos into clean <strong>0-cut shots</strong> and re-identifies objects across cuts.</li>
+          <li>Optionally uses human hands (<code>Video contains hands</code>) both for <strong>skin masking</strong> and as a <strong>universal metric scale ruler</strong> (86 mm palm breadth), or runs purely hand-free for turntable / camera-orbit videos.</li>
+          <li>Harvests 4–6 sharpest, viewpoint-diverse frames per object, identifies each object via <strong>Florence-2 + Gemini Vision</strong>, reconstructs metric 3D meshes (<strong>Hunyuan3D-2mini</strong>, SF3D fallback), and bakes 6-face photographic textures.</li>
+          <li>Provides a headless batch CLI (<code>scripts/opsis_cli.py</code>) for large-scale YouTube-to-3D-Asset extraction.</li>
+        </ol>
+      </div>
+      <div style="display:flex; justify-content:flex-end;">
+        <button id="btnCloseHelpFooter" class="btn btn-primary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let clipsCatalog = [], rejectedClips = [], currentClip = null, currentTrajectory = null;
+    let scene, camera, renderer, controls, objectsGroup;
+    let primaryGroup = null, secondaryGroups = [];
+    let isPlaying = false, animId = null, lastTs = 0, playTime = 0;
+
+    const videoPlayer = document.getElementById('videoPlayer');
+    const timeScrubber = document.getElementById('timeScrubber');
+    const clipSelect = document.getElementById('clipSelect');
+    const chkHasHands = document.getElementById('chkHasHands');
+
+    function create3DLabel(text, accent = '#38bdf8') {
+      const c = document.createElement('canvas'); c.width = 512; c.height = 96;
+      const ctx = c.getContext('2d');
+      const lbl = String(text || 'Object').slice(0, 32);
+      ctx.font = 'bold 28px monospace';
+      const tw = Math.min(460, Math.max(120, ctx.measureText(lbl).width + 36));
+      const x0 = (c.width - tw) * 0.5;
+      ctx.fillStyle = 'rgba(7,11,20,0.88)';
+      ctx.strokeStyle = accent; ctx.lineWidth = 3.5;
+      ctx.fillRect(x0, 18, tw, 54); ctx.strokeRect(x0, 18, tw, 54);
+      ctx.fillStyle = '#f8fafc'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(lbl, c.width * 0.5, 45);
+      const tex = new THREE.CanvasTexture(c);
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+      sp.scale.set(110, 21, 1); sp.userData.isLabel = true; sp.renderOrder = 950;
+      return sp;
+    }
+
+    function initThree() {
+      const cont = document.getElementById('webglContainer');
+      scene = new THREE.Scene(); scene.background = new THREE.Color(0x060913);
+      camera = new THREE.PerspectiveCamera(42, cont.clientWidth / cont.clientHeight, 1, 5000);
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(cont.clientWidth, cont.clientHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      cont.appendChild(renderer.domElement);
+      controls = new THREE.OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = false;
+      controls.addEventListener('change', () => renderer.render(scene, camera));
+      scene.add(new THREE.AmbientLight(0xffffff, 0.78));
+      const d1 = new THREE.DirectionalLight(0xffffff, 0.9); d1.position.set(200, 300, 500); scene.add(d1);
+      const d2 = new THREE.DirectionalLight(0x38bdf8, 0.45); d2.position.set(-300, -100, -200); scene.add(d2);
+      objectsGroup = new THREE.Group(); scene.add(objectsGroup);
+      cont.addEventListener('dblclick', resetCamera);
+      window.addEventListener('resize', () => {
+        camera.aspect = cont.clientWidth / cont.clientHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(cont.clientWidth, cont.clientHeight);
+        renderer.render(scene, camera);
+      });
+    }
+
+    function resetCamera() {
+      let cx = 0, cy = 0, cz = 490;
+      if (currentTrajectory && currentTrajectory.frames && currentTrajectory.frames.length) {
+        const p = currentTrajectory.frames[0].workpiece_pos;
+        if (p && p.length === 3) { cx = p[0]; cy = p[1]; cz = p[2]; }
+      }
+      controls.target.set(cx, cy, cz);
+      camera.position.set(cx, cy, cz + 380);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    // Shared interactive 3-button inline 3D previewer
+    const _previewCache = new Map();
+    let _pRen = null, _pSc = null, _pCam = null, _pAnim = null, _inlineItems = [];
+    function _ensureP() {
+      if (_pRen) return true;
+      _pRen = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+      _pRen.setSize(240, 148);
+      _pSc = new THREE.Scene(); _pSc.background = new THREE.Color(0x0b1120);
+      _pCam = new THREE.PerspectiveCamera(36, 240 / 148, 0.1, 2000);
+      _pSc.add(new THREE.AmbientLight(0xffffff, 0.8));
+      const l = new THREE.DirectionalLight(0xffffff, 0.9); l.position.set(2, 3, 4); _pSc.add(l);
+      return true;
+    }
+    function _loadPMesh(url) {
+      if (_previewCache.has(url)) return _previewCache.get(url);
+      const entry = { group: new THREE.Group(), loaded: false };
+      _previewCache.set(url, entry);
+      const tex = new THREE.TextureLoader().load(url.replace(/\.obj$/i, '.png'));
+      new THREE.OBJLoader().load(url, (obj) => {
+        const box = new THREE.Box3().setFromObject(obj);
+        const c = box.getCenter(new THREE.Vector3()), sz = box.getSize(new THREE.Vector3());
+        const sc = 1.65 / Math.max(sz.x, sz.y, sz.z, 1e-4);
+        obj.position.sub(c).multiplyScalar(sc); obj.scale.setScalar(sc);
+        obj.traverse(ch => { if (ch.isMesh) ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, side: THREE.DoubleSide }); });
+        entry.group.add(obj); entry.loaded = true;
+      });
+      return entry;
+    }
+    function _drawP(item) {
+      if (!_ensureP()) return;
+      const e = _loadPMesh(item.url);
+      if (!e || !e.loaded) return;
+      _pSc.children.slice().forEach(ch => { if (ch.userData.isPm) _pSc.remove(ch); });
+      e.group.userData.isPm = true; e.group.rotation.set(item.pitch, item.yaw, 0); e.group.position.set(item.panX, item.panY, 0);
+      _pCam.position.set(0, 0.35 * item.dist, item.dist); _pCam.lookAt(0, 0, 0);
+      _pSc.add(e.group); _pRen.render(_pSc, _pCam);
+      const ctx = item.canvas.getContext('2d');
+      ctx.clearRect(0, 0, item.canvas.width, item.canvas.height);
+      ctx.drawImage(_pRen.domElement, 0, 0, item.canvas.width, item.canvas.height);
+      _pSc.remove(e.group);
+    }
+    function _startPLoop() {
+      if (_pAnim) return;
+      let t0 = 0;
+      const tick = (ts) => {
+        const p = document.getElementById('panelLeftObjects');
+        if (!p || p.style.display === 'none') { _pAnim = null; return; }
+        if (ts - t0 >= 33) {
+          t0 = ts;
+          _inlineItems.forEach(it => { if (it.autoSpin) it.yaw += 0.03; _drawP(it); });
+        }
+        _pAnim = requestAnimationFrame(tick);
+      };
+      _pAnim = requestAnimationFrame(tick);
+    }
+
+    function renderObjectCards(objs) {
+      const el = document.getElementById('visualObjectsList');
+      el.innerHTML = ''; _inlineItems = [];
+      (objs || []).forEach((o, i) => {
+        const box = document.createElement('div');
+        box.style.cssText = 'background:#070b14; border:1px solid #1e293b; border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:4px; font-family:monospace; font-size:10px;';
+        const dims = Array.isArray(o.dims_mm) ? `${o.dims_mm[0]} × ${o.dims_mm[1]} × ${o.dims_mm[2]} mm` : '—';
+        box.innerHTML = `
+          <div style="display:flex; justify-content:space-between; border-bottom:1px solid #1e293b; padding-bottom:3px;">
+            <span style="color:#22d3ee; font-weight:700;">${o.name || o.object_id}</span>
+            <span style="background:#0891b2; color:#fff; padding:1px 5px; border-radius:3px; font-size:8.5px;">${(o.role || 'object').toUpperCase()}</span>
+          </div>
+          <div class="meta-row"><span>Lifecycle:</span><span class="meta-val">${o.t_appear_sec ?? 0}s → ${o.t_disappear_sec ?? '?'}s</span></div>
+          <div class="meta-row"><span>Dims:</span><span class="meta-val" style="color:#fbbf24;">${dims}</span></div>
+          <div class="meta-row"><span>Weight:</span><span class="meta-val">${o.mass_g ? o.mass_g + ' g' : '—'}</span></div>
+          ${o.obj_url ? `<div class="meta-row"><span>3D Mesh:</span><a href="${o.obj_url}" download style="color:#38bdf8;">${o.obj_url.split('/').pop()}</a></div>
+          <div style="display:flex; justify-content:center; background:#0b1120; border:1px solid #1e293b; border-radius:5px; padding:4px; margin-top:3px;">
+            <canvas class="inline-preview" data-url="${o.obj_url}" width="240" height="148" style="width:240px; height:148px; cursor:grab;"></canvas>
+          </div>` : ''}
+        `;
+        el.appendChild(box);
+      });
+      el.querySelectorAll('.inline-preview').forEach(cv => {
+        const it = { canvas: cv, url: cv.dataset.url, yaw: 0.4, pitch: 0.25, dist: 2.8, panX: 0, panY: 0, autoSpin: true };
+        _loadPMesh(it.url); _inlineItems.push(it);
+        let mode = null, lx = 0, ly = 0;
+        cv.addEventListener('contextmenu', e => e.preventDefault());
+        cv.addEventListener('mousedown', e => { e.preventDefault(); mode = (e.button === 2 || e.button === 1) ? 'pan' : 'rot'; lx = e.clientX; ly = e.clientY; it.autoSpin = false; cv.style.cursor = 'grabbing'; });
+        window.addEventListener('mousemove', e => {
+          if (!mode) return;
+          const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
+          if (mode === 'rot') { it.yaw += dx * 0.015; it.pitch = Math.max(-1.45, Math.min(1.45, it.pitch + dy * 0.015)); }
+          else { it.panX += dx * 0.004 * it.dist; it.panY -= dy * 0.004 * it.dist; }
+          _drawP(it);
+        });
+        window.addEventListener('mouseup', () => { if (mode) { mode = null; cv.style.cursor = 'grab'; } });
+        cv.addEventListener('wheel', e => { e.preventDefault(); it.dist = Math.max(1.1, Math.min(7, it.dist * (e.deltaY > 0 ? 1.12 : 0.89))); _drawP(it); }, { passive: false });
+        cv.addEventListener('dblclick', () => { it.yaw = 0.4; it.pitch = 0.25; it.dist = 2.8; it.panX = 0; it.panY = 0; it.autoSpin = true; _drawP(it); });
+      });
+      if (_inlineItems.length) _startPLoop();
+    }
+
+    function load3DObjects() {
+      while (objectsGroup.children.length) objectsGroup.remove(objectsGroup.children[0]);
+      primaryGroup = new THREE.Group(); secondaryGroups = [];
+      objectsGroup.add(primaryGroup);
+      const wpName = (currentTrajectory && currentTrajectory.workpiece_name) || (currentClip && currentClip.workpiece) || 'Object 0';
+      const wpLbl = create3DLabel(wpName, '#38bdf8'); wpLbl.position.set(0, 52, 0); primaryGroup.add(wpLbl);
+
+      if (currentClip && currentClip.obj_url) {
+        const tex = new THREE.TextureLoader().load(currentClip.obj_url.replace(/\.obj$/i, '.png'), () => renderer.render(scene, camera));
+        new THREE.OBJLoader().load(currentClip.obj_url, (obj) => {
+          obj.traverse(ch => { if (ch.isMesh) ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, side: THREE.DoubleSide }); });
+          primaryGroup.add(obj); renderer.render(scene, camera);
+        });
+      }
+      const scObjs = (currentTrajectory && currentTrajectory.scene_objects) || [];
+      for (let i = 1; i < scObjs.length; i++) {
+        const o = scObjs[i];
+        if (!o.obj_url) continue;
+        const g = new THREE.Group(); g.visible = false;
+        const sp = create3DLabel(o.name || o.object_id, o.color_hex || '#a78bfa'); sp.position.set(0, 48, 0); g.add(sp);
+        const tex = new THREE.TextureLoader().load(o.obj_url.replace(/\.obj$/i, '.png'), () => renderer.render(scene, camera));
+        new THREE.OBJLoader().load(o.obj_url, (obj) => {
+          obj.traverse(ch => { if (ch.isMesh) ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, side: THREE.DoubleSide }); });
+          g.add(obj); renderer.render(scene, camera);
+        });
+        objectsGroup.add(g);
+        secondaryGroups.push({ group: g, traj: o.trajectory_6dof || [] });
+      }
+      resetCamera();
+    }
+
+    function updateFrame(norm) {
+      if (!currentTrajectory || !currentTrajectory.frames || !currentTrajectory.frames.length) return;
+      const frames = currentTrajectory.frames;
+      const idx = Math.min(frames.length - 1, Math.max(0, Math.round(norm * (frames.length - 1))));
+      const f = frames[idx];
+      document.getElementById('frameCounterBadge').textContent = `Frame: ${idx} / ${frames.length - 1}`;
+      const showObj = document.getElementById('chkShowObjects').checked;
+      const showLbl = document.getElementById('chkShowLabels').checked;
+      if (primaryGroup && f.workpiece_pos) {
+        const o0 = (currentTrajectory.scene_objects || [])[0];
+        const act = !o0 || (idx >= (o0.frame_appear ?? 0) && idx <= (o0.frame_disappear ?? 1e9));
+        primaryGroup.visible = showObj && act;
+        primaryGroup.position.set(f.workpiece_pos[0], f.workpiece_pos[1], f.workpiece_pos[2]);
+        if (f.workpiece_quat) primaryGroup.quaternion.set(f.workpiece_quat[0], f.workpiece_quat[1], f.workpiece_quat[2], f.workpiece_quat[3]);
+        primaryGroup.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl; });
+      }
+      secondaryGroups.forEach(e => {
+        const st = e.traj[idx];
+        if (st && st.visible && st.pos) {
+          e.group.visible = showObj;
+          e.group.position.set(st.pos[0], st.pos[1], st.pos[2]);
+          if (st.quat) e.group.quaternion.set(st.quat[0], st.quat[1], st.quat[2], st.quat[3]);
+          e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl; });
+        } else { e.group.visible = false; }
+      });
+      // Draw 2D object bounding box overlay on video
+      const cv = document.getElementById('videoOverlayCanvas');
+      if (cv && videoPlayer.clientWidth) {
+        cv.width = videoPlayer.clientWidth; cv.height = videoPlayer.clientHeight;
+        const ctx = cv.getContext('2d'); ctx.clearRect(0, 0, cv.width, cv.height);
+        if (Array.isArray(f.wp_bbox_2d) && f.wp_bbox_2d.length === 4) {
+          const [x1, y1, x2, y2] = f.wp_bbox_2d;
+          ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.5;
+          ctx.strokeRect(x1 * cv.width, y1 * cv.height, (x2 - x1) * cv.width, (y2 - y1) * cv.height);
+        }
+      }
+      renderer.render(scene, camera);
+    }
+
+    async function selectClip(cid) {
+      const c = clipsCatalog.find(x => x.id === cid) || rejectedClips.find(x => x.id === cid);
+      if (!c) return;
+      currentClip = c;
+      if (clipsCatalog.some(x => x.id === cid)) clipSelect.value = cid;
+      videoPlayer.src = c.video_url; videoPlayer.load();
+      timeScrubber.max = c.duration_sec; timeScrubber.value = 0; playTime = 0;
+      document.getElementById('timeDuration').textContent = `${c.duration_sec.toFixed(2)}s`;
+      document.getElementById('lblParentVideo').textContent = c.parent_video || '—';
+      document.getElementById('lblWorkpiece').textContent = c.workpiece || '—';
+      document.getElementById('lblHandsMode').textContent = chkHasHands.checked ? 'Hands ON (86mm Palm Ruler + Skin Mask)' : 'Hands OFF (Pure Object / Orbit Mode)';
+      document.getElementById('lblShotAudit').textContent = (c.input_validation && c.input_validation.passed) ? 'PASS (0 cuts)' : 'REJECTED';
+      document.getElementById('btnExportZip').href = `/api/clip/${cid}/export-zip`;
+      const yt = document.getElementById('headerYoutubeLink');
+      if (c.source_url) { yt.href = c.source_url; yt.style.display = 'inline-flex'; } else { yt.style.display = 'none'; }
+
+      const res = await fetch(`/api/clip/${cid}/trajectory?t=${Date.now()}`);
+      currentTrajectory = res.ok ? await res.json() : null;
+      const vid = (currentTrajectory && currentTrajectory.visual_object_id) || {};
+      const dims = (currentTrajectory && currentTrajectory.workpiece_dims_mm) || {};
+      const phys = (currentTrajectory && currentTrajectory.workpiece_physics) || {};
+      document.getElementById('lblIdName').textContent = vid.identified_name || c.workpiece || '—';
+      document.getElementById('lblIdProv').textContent = vid.provider || '—';
+      document.getElementById('lblDims').textContent = dims.width ? `${dims.width} × ${dims.depth} × ${dims.height} mm` : '—';
+      document.getElementById('lblMass').textContent = phys.estimated_mass_g ? `${phys.estimated_mass_g} g` : '—';
+      renderObjectCards((currentTrajectory && currentTrajectory.scene_objects) || c.scene_objects || []);
+      load3DObjects();
+      updateFrame(0);
+    }
+
+    async function loadClips() {
+      clipsCatalog = await (await fetch('/api/clips')).json();
+      rejectedClips = await (await fetch('/api/clips/rejected')).json();
+      clipSelect.innerHTML = '';
+      clipsCatalog.forEach(c => {
+        const o = document.createElement('option'); o.value = c.id; o.textContent = c.title; clipSelect.appendChild(o);
+      });
+      document.getElementById('quarantineCountBadge').textContent = String(rejectedClips.length);
+      const qList = document.getElementById('quarantineList'); qList.innerHTML = '';
+      rejectedClips.forEach(c => {
+        const d = document.createElement('div'); d.className = 'quarantine-card';
+        d.innerHTML = `<div style="font-size:11px; font-weight:700; color:#f8fafc;">${c.title}</div><div style="font-size:9.5px; color:#fca5a5; font-family:monospace;">${c.id}</div>`;
+        d.onclick = () => { selectClip(c.id); document.getElementById('quarantineDropdownMenu').style.display = 'none'; };
+        qList.appendChild(d);
+      });
+      if (clipsCatalog.length) selectClip(clipsCatalog[0].id);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      initThree();
+      loadClips();
+      clipSelect.addEventListener('change', e => selectClip(e.target.value));
+      document.getElementById('btnPrevClip').onclick = () => { if (clipSelect.selectedIndex > 0) selectClip(clipSelect.options[clipSelect.selectedIndex - 1].value); };
+      document.getElementById('btnNextClip').onclick = () => { if (clipSelect.selectedIndex < clipSelect.options.length - 1) selectClip(clipSelect.options[clipSelect.selectedIndex + 1].value); };
+      chkHasHands.addEventListener('change', () => {
+        document.getElementById('discoverModeBadge').textContent = chkHasHands.checked ? 'Hands: ON' : 'Hands: OFF';
+        document.getElementById('lblHandsMode').textContent = chkHasHands.checked ? 'Hands ON (86mm Palm Ruler + Skin Mask)' : 'Hands OFF (Pure Object / Orbit Mode)';
+      });
+      document.getElementById('chkShowObjects').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
+      document.getElementById('chkShowLabels').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
+      timeScrubber.addEventListener('input', e => {
+        playTime = parseFloat(e.target.value); videoPlayer.currentTime = playTime;
+        document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+        updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+      });
+      document.getElementById('btnPlayPause').onclick = () => {
+        isPlaying = !isPlaying;
+        document.getElementById('btnPlayPause').textContent = isPlaying ? '⏸ Pause' : '▶ Play';
+        if (isPlaying) {
+          videoPlayer.play().catch(() => {});
+          lastTs = performance.now();
+          const step = (ts) => {
+            if (!isPlaying) return;
+            const dur = currentClip ? currentClip.duration_sec : 10;
+            playTime = (playTime + (ts - lastTs) / 1000) % dur; lastTs = ts;
+            timeScrubber.value = playTime; document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+            updateFrame(playTime / dur);
+            animId = requestAnimationFrame(step);
+          };
+          animId = requestAnimationFrame(step);
+        } else { videoPlayer.pause(); if (animId) cancelAnimationFrame(animId); }
+      };
+      document.getElementById('btnPrevFrame').onclick = () => { const dt = 1 / (currentClip ? currentClip.fps : 30); playTime = Math.max(0, playTime - dt); timeScrubber.value = playTime; videoPlayer.currentTime = playTime; updateFrame(playTime / (currentClip ? currentClip.duration_sec : 1)); };
+      document.getElementById('btnNextFrame').onclick = () => { const dt = 1 / (currentClip ? currentClip.fps : 30); const dur = currentClip ? currentClip.duration_sec : 10; playTime = Math.min(dur, playTime + dt); timeScrubber.value = playTime; videoPlayer.currentTime = playTime; updateFrame(playTime / dur); };
+
+      const leftTabs = [
+        ['tabLeftVideoBtn', 'panelLeftVideo'],
+        ['tabLeftSceneBtn', 'panelLeftScene'],
+        ['tabLeftObjectsBtn', 'panelLeftObjects'],
+      ];
+      leftTabs.forEach(([bId, pId]) => {
+        document.getElementById(bId).onclick = () => {
+          leftTabs.forEach(([ob, op]) => {
+            document.getElementById(ob).classList.toggle('active', ob === bId);
+            document.getElementById(op).style.display = (ob === bId) ? 'flex' : 'none';
+          });
+          if (bId === 'tabLeftObjectsBtn' && _inlineItems.length) _startPLoop();
+        };
+      });
+
+      const qBtn = document.getElementById('btnQuarantineDropdown'), qMenu = document.getElementById('quarantineDropdownMenu');
+      qBtn.onclick = e => { e.stopPropagation(); qMenu.style.display = (qMenu.style.display === 'flex') ? 'none' : 'flex'; };
+      document.addEventListener('click', e => { if (!qMenu.contains(e.target) && e.target !== qBtn) qMenu.style.display = 'none'; });
+
+      const hm = document.getElementById('helpModal');
+      document.getElementById('btnOpenHelpModal').onclick = () => { hm.style.display = 'flex'; };
+      document.getElementById('btnCloseHelpModal').onclick = () => { hm.style.display = 'none'; };
+      document.getElementById('btnCloseHelpFooter').onclick = () => { hm.style.display = 'none'; };
+
+      document.getElementById('btnRunDiscover').onclick = async () => {
+        if (!currentClip) return;
+        const out = document.getElementById('discoverTracksList');
+        out.textContent = 'Scanning full clip for objects...';
+        const res = await fetch('/api/opsis/discover', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clip_id: currentClip.id, has_hands: chkHasHands.checked }),
+        });
+        const data = await res.json();
+        out.innerHTML = (data.tracks || []).map(t =>
+          `<div style="padding:3px 0; border-bottom:1px solid #1e293b;"><strong>${t.track_id}</strong> (${t.held_by}) · f=${t.frame_appear}..${t.frame_disappear} · ${t.harvested_views} angles</div>`
+        ).join('') || 'No foreground objects detected.';
+      };
+    });
+  </script>
+</body>
+</html>
