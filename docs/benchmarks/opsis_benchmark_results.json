@@ -4,7 +4,7 @@
     "num_scenarios": 5,
     "mean_error_before_pct": 76.33,
     "mean_error_after_pct": 7.51,
-    "avg_latency_ms": 0.572,
+    "avg_latency_ms": 0.659,
     "scenarios": [
       {
         "scenario": "unboxing_box_and_knife",
@@ -55,14 +55,14 @@
     "predicted_global_objects": 5,
     "exact_cluster_match": false,
     "cross_video_false_merges": 0,
-    "latency_ms": 365.48
+    "latency_ms": 350.1
   },
   "multiview_and_baking": {
     "multiview_backend": "opencv_sfm",
     "num_views": 4,
     "coverage_score": 1.0,
-    "orbit_inversion_ms": 149.13,
-    "six_face_bake_ms": 42.57,
+    "orbit_inversion_ms": 315.29,
+    "six_face_bake_ms": 62.02,
     "baked_views": 6
   },
   "hoi_contact_refiner": {
@@ -70,7 +70,7 @@
     "mean_penetration_before_mm": 10.765,
     "mean_penetration_after_mm": 0.09,
     "penetration_reduction_pct": 99.2,
-    "ms_per_frame": 0.823
+    "ms_per_frame": 1.812
   },
   "real_model_corpus_qa": {
     "hunyuan3d": {

@@ -46,6 +46,7 @@ from opsis.multiview_geometry import (
     order_crops_for_six_face_baking,
 )
 from opsis.object_mesh_3d_gen import export_coacd_collision_parts
+from opsis.praxis_bridge import export_praxis_object_pack
 from opsis.scene_object_registry import (
     DynamicSceneObjectRegistry,
     _semantic_object_family,
@@ -480,6 +481,25 @@ def cmd_process(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export_praxis(args: argparse.Namespace) -> int:
+    """Exports one or all Opsis processed clips into Praxis-ready object packs."""
+    os.makedirs(args.out_dir, exist_ok=True)
+    if args.clip_id:
+        cids = list(args.clip_id)
+    else:
+        cids = [
+            os.path.basename(p).replace("_trajectory.json", "")
+            for p in sorted(glob.glob(os.path.join(PROCESSED_DIR, "*_trajectory.json")))
+        ]
+    exported = []
+    for cid in cids:
+        pack = export_praxis_object_pack(cid, REPO_ROOT, args.out_dir)
+        if pack:
+            exported.append({"clip_id": cid, "pack_dir": pack})
+    print(json.dumps({"exported_count": len(exported), "out_dir": args.out_dir, "packs": exported}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="opsis_cli", description="Opsis Headless Video-to-3D-Object Extractor")
     sub = p.add_subparsers(dest="command", required=True)
@@ -496,6 +516,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--object-3d-plugin", default="hunyuan3d", help="Primary 3D generator: hunyuan3d (default, SF3D fallback), sf3d, auto")
     p_proc.add_argument("--slice-cuts", action="store_true", help="Auto-slice local MP4 into 0-cut shots before object extraction")
     p_proc.set_defaults(func=cmd_process)
+
+    p_exp = sub.add_parser("export-praxis", help="Export Opsis 3D object packs ready for Praxis consumption")
+    p_exp.add_argument("--clip-id", action="append", default=[], help="Specific clip_id(s) to export (defaults to all)")
+    p_exp.add_argument("--out-dir", default=os.path.join(REPO_ROOT, "data", "processed", "praxis_packs"), help="Output pack directory")
+    p_exp.set_defaults(func=cmd_export_praxis)
     return p
 
 

@@ -46,6 +46,10 @@ from opsis.visual_reid import (
     cosine_similarity,
     reidentify_objects_multimodal,
 )
+from opsis.praxis_bridge import (
+    export_praxis_object_pack,
+    load_opsis_object_pack,
+)
 from opsis.web_physical_grounding import PhysicalObjectSpec, PhysicalSpecResolver
 
 __all__ = [
@@ -79,6 +83,8 @@ __all__ = [
     "SceneObjectRecord",
     "infer_role_and_function",
     "VisualObjectIdentifier",
+    "export_praxis_object_pack",
+    "load_opsis_object_pack",
     "PhysicalObjectSpec",
     "PhysicalSpecResolver",
 ]
