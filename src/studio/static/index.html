@@ -133,12 +133,8 @@
     <div style="display:flex; align-items:center; gap:8px;">
       <button id="btnPrevClip" class="btn" title="Previous clip">◀</button>
       <button id="btnNextClip" class="btn" title="Next clip">▶</button>
-      <select id="clipSelect" style="width:340px;"><option value="">Loading clips...</option></select>
+      <select id="clipSelect" style="width:360px;"><option value="">Loading clips...</option></select>
       <a id="headerYoutubeLink" href="#" target="_blank" rel="noopener noreferrer" class="btn" style="display:none; background:#7f1d1d; border-color:#ef4444; color:#fecaca;">▶ YouTube</a>
-      <label class="pill" style="border-color:#0284c7; color:#7dd3fc;" title="When checked, Opsis masks out human hands and uses the adult palm (86 mm) as a metric scale ruler. Uncheck for hand-free turntable / camera-orbit videos.">
-        <input type="checkbox" id="chkHasHands" checked style="accent-color:#38bdf8; cursor:pointer;">
-        <span>Video contains hands</span>
-      </label>
     </div>
 
     <div style="display:flex; align-items:center; gap:8px; position:relative;">
@@ -158,11 +154,11 @@
   </header>
 
   <main>
-    <!-- LEFT PANE: Video & Objects | Scene & Cuts | Object Infos -->
+    <!-- LEFT PANE: Video & Objects | Scene Info | Object Infos -->
     <section class="col-left">
       <div class="tabs-header">
         <button id="tabLeftVideoBtn" class="tab-btn active">Video &amp; Objects</button>
-        <button id="tabLeftSceneBtn" class="tab-btn">Scene &amp; Cuts</button>
+        <button id="tabLeftSceneBtn" class="tab-btn">Scene Info</button>
         <button id="tabLeftObjectsBtn" class="tab-btn">Object Infos</button>
       </div>
 
@@ -192,20 +188,34 @@
         </div>
       </div>
 
-      <!-- Tab 2: Scene & Cuts -->
+      <!-- Tab 2: Scene Info (Camera Intrinsics, Depth Cues & Hands Detection) -->
       <div id="panelLeftScene" class="tab-panel" style="display:none;">
         <div class="card">
-          <div class="card-title"><span>Clip &amp; Shot Continuity</span></div>
+          <div class="card-title"><span>Scene &amp; Video Metadata</span></div>
           <div class="meta-row"><span>Source Video:</span><span id="lblParentVideo" class="meta-val">—</span></div>
           <div class="meta-row"><span>Primary Object:</span><span id="lblWorkpiece" class="meta-val" style="color:#38bdf8;">—</span></div>
-          <div class="meta-row"><span>Hands Mode:</span><span id="lblHandsMode" class="meta-val">—</span></div>
-          <div class="meta-row"><span>Shot Continuity:</span><span id="lblShotAudit" class="meta-val" style="color:#34d399;">—</span></div>
+          <div class="meta-row"><span>Resolution / Aspect:</span><span id="lblResolution" class="meta-val">—</span></div>
+          <div class="meta-row"><span>FPS / Duration:</span><span id="lblFpsDur" class="meta-val">—</span></div>
         </div>
-        <div class="card">
-          <div class="card-title"><span>Multi-Cut Philosophy</span></div>
-          <div style="font-size:10.5px; color:#cbd5e1; line-height:1.45;">
-            A raw YouTube video containing hard cuts is treated as an ordered sequence of <strong>0-cut shots</strong>. Opsis extracts objects from each continuous shot independently, then re-identifies matching objects across cuts using visual + VLM descriptors.
-          </div>
+
+        <div class="card" style="border-color:#1e3a5f;">
+          <div class="card-title"><span>Camera Optics &amp; Depth Priors</span></div>
+          <div class="meta-row"><span>Camera Type / View:</span><span id="lblCamType" class="meta-val" style="color:#a78bfa;">—</span></div>
+          <div class="meta-row"><span>Focal Length (px):</span><span id="lblFocalPx" class="meta-val" style="color:#fbbf24;">—</span></div>
+          <div class="meta-row"><span>Est. 35mm Eq. Focal:</span><span id="lblFocalEq" class="meta-val" style="color:#34d399;">—</span></div>
+          <div class="meta-row"><span>Principal Point (cx, cy):</span><span id="lblPrincipalPt" class="meta-val">—</span></div>
+          <div class="meta-row"><span>Vertical FOV:</span><span id="lblFovY" class="meta-val">—</span></div>
+          <div class="meta-row"><span>Ref. Depth / Distance:</span><span id="lblCamDist" class="meta-val">—</span></div>
+        </div>
+
+        <div class="card" style="border-color:#0e7490;">
+          <div class="card-title"><span>Hands &amp; Metric Ruler</span></div>
+          <div class="meta-row"><span>Hands Detected in Scene:</span><span id="lblHandsDetected" class="meta-val" style="color:#34d399;">—</span></div>
+          <label class="pill" style="border-color:#0284c7; color:#7dd3fc; justify-content:space-between; width:100%; padding:6px 8px;" title="Enable hand skin masking and 86 mm adult palm metric scale calibration. Uncheck for hand-free scenes.">
+            <span>Video contains hands (use 86mm palm ruler)</span>
+            <input type="checkbox" id="chkHasHands" checked style="accent-color:#38bdf8; cursor:pointer;">
+          </label>
+          <div class="meta-row"><span>Active Scale Mode:</span><span id="lblHandsMode" class="meta-val">—</span></div>
         </div>
       </div>
 
@@ -531,8 +541,13 @@
       document.getElementById('timeDuration').textContent = `${c.duration_sec.toFixed(2)}s`;
       document.getElementById('lblParentVideo').textContent = c.parent_video || '—';
       document.getElementById('lblWorkpiece').textContent = c.workpiece || '—';
-      document.getElementById('lblHandsMode').textContent = chkHasHands.checked ? 'Hands ON (86mm Palm Ruler + Skin Mask)' : 'Hands OFF (Pure Object / Orbit Mode)';
-      document.getElementById('lblShotAudit').textContent = (c.input_validation && c.input_validation.passed) ? 'PASS (0 cuts)' : 'REJECTED';
+      document.getElementById('lblFpsDur').textContent = `${(c.fps || 30).toFixed(1)} fps · ${c.duration_sec.toFixed(2)}s (${c.total_frames} f)`;
+      videoPlayer.onloadedmetadata = () => {
+        if (videoPlayer.videoWidth && videoPlayer.videoHeight) {
+          const ar = (videoPlayer.videoWidth / videoPlayer.videoHeight).toFixed(2);
+          document.getElementById('lblResolution').textContent = `${videoPlayer.videoWidth} × ${videoPlayer.videoHeight} (${ar}:1)`;
+        }
+      };
       document.getElementById('btnExportZip').href = `/api/clip/${cid}/export-zip`;
       const yt = document.getElementById('headerYoutubeLink');
       if (c.source_url) { yt.href = c.source_url; yt.style.display = 'inline-flex'; } else { yt.style.display = 'none'; }
@@ -542,6 +557,43 @@
       const vid = (currentTrajectory && currentTrajectory.visual_object_id) || {};
       const dims = (currentTrajectory && currentTrajectory.workpiece_dims_mm) || {};
       const phys = (currentTrajectory && currentTrajectory.workpiece_physics) || {};
+      const intr = (currentTrajectory && currentTrajectory.camera_intrinsics) || c.camera_intrinsics || {};
+      const cam3 = (currentTrajectory && currentTrajectory.camera_three) || c.camera_three || {};
+
+      // Populate Camera Optics & Depth Priors
+      const fx = intr.fx || null, fy = intr.fy || null, cx = intr.cx || null, cy = intr.cy || null;
+      document.getElementById('lblFocalPx').textContent = (fx && fy) ? `fx=${fx} px, fy=${fy} px` : 'Estimated (uncalibrated)';
+      document.getElementById('lblPrincipalPt').textContent = (cx && cy) ? `(${cx}, ${cy}) px` : 'Image center';
+      const fovY = cam3.fov_y_deg || (fy && cy ? (2 * Math.atan(cy / fy) * 180 / Math.PI) : null);
+      document.getElementById('lblFovY').textContent = fovY ? `${Number(fovY).toFixed(1)}°` : '—';
+      if (fx && cx) {
+        const eq35 = (36.0 * fx / (2.0 * cx));
+        document.getElementById('lblFocalEq').textContent = `~${eq35.toFixed(0)} mm (35mm eq.)`;
+      } else {
+        document.getElementById('lblFocalEq').textContent = '—';
+      }
+      const zDist = (cam3.position && cam3.position[2]) ? cam3.position[2] : null;
+      document.getElementById('lblCamDist').textContent = zDist ? `${Number(zDist).toFixed(0)} mm` : '—';
+      const inVal = (currentTrajectory && currentTrajectory.input_validation) || c.input_validation || {};
+      const frontRatio = inVal.metrics && inVal.metrics.front_view_ratio;
+      document.getElementById('lblCamType').textContent = (frontRatio !== undefined && frontRatio >= 0.45)
+        ? `Fixed Monocular Tabletop (${Math.round(frontRatio * 100)}% POV)`
+        : 'Monocular RGB (Uncalibrated)';
+
+      // Detect whether hands are present in this scene and sync the checkbox
+      const frames = (currentTrajectory && currentTrajectory.frames) || [];
+      const nonZero = (pts) => Array.isArray(pts) && pts.some(p => Math.abs(p[0]) > 1e-3 || Math.abs(p[1]) > 1e-3 || Math.abs(p[2]) > 1e-3);
+      const hasRH = frames.some(fr => nonZero(fr.rh_joints));
+      const hasLH = frames.some(fr => nonZero(fr.lh_joints));
+      const detectedHands = hasRH || hasLH;
+      document.getElementById('lblHandsDetected').textContent = (hasRH && hasLH)
+        ? 'Yes — Bimanual (LH + RH)'
+        : (hasRH ? 'Yes — Right Hand (RH)' : (hasLH ? 'Yes — Left Hand (LH)' : 'No hands detected'));
+      document.getElementById('lblHandsDetected').style.color = detectedHands ? '#34d399' : '#94a3b8';
+      chkHasHands.checked = detectedHands || Boolean(c.has_hands);
+      document.getElementById('discoverModeBadge').textContent = chkHasHands.checked ? 'Hands: ON' : 'Hands: OFF';
+      document.getElementById('lblHandsMode').textContent = chkHasHands.checked ? 'Hands ON (86mm Palm Ruler + Skin Mask)' : 'Hands OFF (Pure Object / Orbit Mode)';
+
       document.getElementById('lblIdName').textContent = vid.identified_name || c.workpiece || '—';
       document.getElementById('lblIdProv').textContent = vid.provider || '—';
       document.getElementById('lblDims').textContent = dims.width ? `${dims.width} × ${dims.depth} × ${dims.height} mm` : '—';
