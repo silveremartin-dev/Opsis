@@ -2,36 +2,48 @@
 
 [![Open Object Extraction in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/silveremartin-dev/Opsis/blob/main/notebooks/opsis_object_extraction_gpu.ipynb)
 
-**Opsis** *(from Greek ὄψις — vision, perception)* is an autonomous, practical integration engine that turns raw monocular videos (YouTube URLs or local MP4s — **with or without hands**, **with or without hard scene cuts**) into **metric, multi-view textured 3D object assets** (`.obj`, `.mtl`, `.png`, `objects_manifest.json`).
+**Opsis** *(from Greek ὄψις — vision, perception)* is an autonomous, pragmatic **Monocular Video-to-3D-Object** integration engine packaged as an installable Python library (`opsis`), a headless batch CLI, a GPU Colab extractor, and a 3-pane interactive WebGL Studio. It turns raw monocular videos (YouTube URLs or local MP4s — **with or without hands**, **with or without hard scene cuts**) into **metric, multi-view textured 3D object assets** (`.obj`, `.mtl`, `.png`, `*_collision.obj`, `objects_manifest.json`).
 
 Opsis is both:
 * a **standalone open-source tool** for anyone who wants to discover, identify, measure, and extract 3D objects from everyday videos, and
-* the dedicated **3D Object Solver** companion to [**Praxis**](https://github.com/silveremartin-dev/Praxis) (*Opsis* perceives and models the physical objects; *Praxis* learns bimanual manipulation and humanoid robot policies).
+* the dedicated **3D Object Perception & Reconstruction foundation** for [**Praxis**](https://github.com/silveremartin-dev/Praxis) (*Opsis* perceives and models the physical objects; *Praxis* learns bimanual manipulation and humanoid robot policies).
 
 ---
 
-## Core Design Principles
+## Documentation Hub
 
-1. **Pragmatic Integration of Best-in-Class Bricks**:
-   Instead of reinventing a single research algorithm from scratch, Opsis combines complementary open-source SOTA bricks into a reliable end-to-end tool:
-   * **0-Cut Multi-Shot Decomposition**: A raw video containing hard scene cuts is treated as an ordered sequence of continuous **0-cut shots**. Objects are discovered inside each shot and **re-identified across cuts** so the same physical object appearing in multiple shots contributes more viewing angles.
-   * **Optional Hands Mode (`Video contains hands` / `--has-hands` vs `--no-hands`)**:
-     * **Hands ON**: Automatically masks out human skin/hands from object crops, tracks object-hand contact lifecycles (`[frame_appear, frame_disappear]`), and uses the invariant adult human palm (`~86 mm`) as a **universal metric scale ruler**.
-     * **Hands OFF**: Runs pure object-centric discovery for turntable spins, product showcases, or camera-orbit walkarounds.
-   * **Multi-Frame Multi-Angle Harvesting + Camera-Motion Inversion**:
-     When an object rotates in front of a fixed camera (or a camera orbits a fixed object), Opsis harvests 4–6 sharpest, least-occluded viewpoints across the video — paving the way for feed-forward multi-view geometry (**VGGT / MASt3R**) and **6-face photographic texture baking** instead of single-image hallucination.
-   * **Order-of-Magnitude Scale Grounding + Web Specs**:
-     Cross-checks VLM/web manufacturer dimensions (**Florence-2 + Gemini Vision + Web Grounding**) against the physical scale observed in the video (hand-ruler / grasp span). If the text prior agrees within `±45%`, the exact manufacturer spec is kept; if it disagrees wildly (e.g. confusing a `200 mm` unboxing box with a `91 mm` knife), the visual metric measurement overrides automatically.
-   * **Single Best 3D Generator (`Hunyuan3D-2mini`, with `SF3D` fallback)**:
-     Fast, clean 3D mesh reconstruction without redundant multi-engine overhead.
+* **[System Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Full 7-stage pipeline diagram, cascading SOTA brick matrix, package layout, and Praxis integration bridge.
+* **[Benchmarks (`docs/BENCHMARK.md`)](docs/BENCHMARK.md)** — Reproducible Opsis benchmarks (`scripts/benchmark_opsis.py`): **10.2×** metric scale error reduction (`76.3% → 7.5%`), **99.2%** HOI fingertip penetration reduction, **>90%** dimensional accuracy across 36 real Hunyuan3D/SF3D assets, and 0 cross-video false Re-ID merges.
+* **[Sources & Provenance (`docs/SOURCES_AND_PROVENANCE.md`)](docs/SOURCES_AND_PROVENANCE.md)** — Full attribution and licensing for the curated YouTube corpus, foundation models, and open-source libraries.
+* **[Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md)** — Completed milestones and upcoming Praxis bridge refinements.
+
+---
+
+## Core Design Principles & Integrated SOTA Stack
+
+Instead of reinventing a single research algorithm from scratch, Opsis pragmatically integrates complementary open-source SOTA bricks into a cascading, zero-hard-failure end-to-end pipeline:
+
+* **0-Cut Multi-Shot Decomposition + Cross-Cut Re-ID (`DINOv2` + HSV/Lab + Scale Consistency)**:
+  A raw video containing hard scene cuts is decomposed by `AutomatedVideoSlicer` into continuous **0-cut shots** (1 scene = 0 cuts). Physical objects are matched across shots of the same parent video via `reidentify_objects_multimodal` (`opsis/visual_reid.py`), strictly isolated per parent video so unrelated clips never collide.
+* **Optional Hands Mode (`--has-hands` vs `--no-hands`) + Semantic Hand Masking**:
+  * **Hands ON**: Uses 2D hand landmark convex hulls / **MediaPipe Hands** (`opsis/segmentation_backends.py`) to exclude human hands from object crops, tracks exact `[frame_appear, frame_disappear]` lifecycles, uses the adult palm (`~86 mm`) as a metric ruler, and refines hand-object contact via **EasyHOI / HOLD** priors (`opsis/hoi_contact_refiner.py`).
+  * **Hands OFF**: Completely disables hand/skin subtraction so warm-colored rigid objects (wood, cardboard, brass, gold) are preserved intact on turntables or camera walkarounds.
+* **Crisp Foreground Matting & Per-Object Metric Depth**:
+  Combines **Florence-2 + SAM-2 + BiRefNet / RMBG-2.0** (`opsis/segmentation_backends.py`) with multi-keyframe **Apple Depth-Pro** (`estimate_per_object_metric_depths`) to recover camera optics `(fx, fy, cx, cy)` and true per-object metric depth.
+* **Multi-View Camera-Motion / Object-Rotation Inversion (`VGGT-1B` → `MASt3R` → `OpenCV SfM`)**:
+  Harvests 4–6 sharpest, least-occluded viewpoints as an object rotates, recovers relative virtual camera orbit poses (`opsis/multiview_geometry.py`), and drives **pose-aware 6-face photographic texture baking**.
+* **Multi-View VLM Identification + Global Relative Metric Scale Graph**:
+  Composites harvested angles into a **2×2 multi-view contact sheet** for **Gemini Vision / Google Vision** + Web Grounding (`opsis/visual_object_identifier.py`), then jointly solves the metric dimensions of **all co-visible objects** via weighted log-linear least squares (`opsis/metric_scale_graph.py`) combining the hand ruler, web specs, Depth-Pro depths, and co-visible pixel size ratios.
+* **Multi-View 3D Generation (`Hunyuan3D-2mv` → `Hunyuan3D-2mini` → `SF3D` → Tier-2 Silhouette) + MuJoCo Prep**:
+  Feeds real multi-angle views into `Hunyuan3D-2mv` (falling back cleanly to `Hunyuan3D-2mini`, `SF3D/TripoSR`, and sculpted silhouette relief), optimizes topology with **`pyfqmr`** quadric decimation, exports optional **`CoACD`** convex collision hulls for MuJoCo, and grades every asset with an objective **3D Auto-QA** gate (`opsis/mesh_qa.py`).
 
 ---
 
 ## Opsis Studio — 3-Pane Interactive 2D/3D Object Laboratory
 
 Opsis Studio provides a lightweight, focused 3-pane web inspector (`http://127.0.0.1:8065`):
-* **Header Bar**: Clip switcher, YouTube source link, **`Video contains hands`** checkbox, global **`Quarantine`** dropdown, and **`? Help & About`**.
-* **Left Pane**: `Video & Objects` (synchronized video + 2D bbox overlay + live Scan button) | `Scene & Cuts` (0-cut continuity & multi-cut info) | **`Object Infos`** (interactive 3-button mouse 3D previews for every extracted object).
+* **Header Bar**: Clip switcher, YouTube source link, global **`Quarantine`** dropdown, and **`? Help & About`**.
+* **Left Pane**: `Video & Objects` (synchronized video + live active objects + 2D bbox overlay) | `Scene Info` (`Video contains hands` + **Camera Optics & Depth Priors**) | **`Object Infos`** (interactive 3-button mouse 3D previews, `3D Solver` provenance, and `[frame_appear, frame_disappear]` ranges).
 * **Center Pane**: Three.js 3D viewport with floating **3D object labels** and double-click camera reset.
 * **Right Pane**: Metric scale & VLM audit + one-click **3D Objects Bundle (`.zip`: `.obj` + `.mtl` + `.png` + metadata)** export.
 
@@ -51,25 +63,22 @@ python src/studio/run.py 8065
 
 ---
 
-## Headless Batch CLI (`scripts/opsis_cli.py`)
+## Headless Batch CLI & Benchmarks
 
 ```bash
-# 1. YouTube URL containing hands (auto-slices cuts, re-IDs objects across cuts, uses 86mm palm ruler)
-python scripts/opsis_cli.py process "https://www.youtube.com/watch?v=StZCIDBKI-A" --has-hands --out-dir ./opsis_out
+# 1. Install Opsis as a reusable Python package (also used by Praxis)
+pip install -e .
 
-# 2. Hand-free local product / turntable video (with automatic multi-cut slicing)
+# 2. YouTube URL containing hands (auto-slices cuts, re-IDs objects across cuts, uses 86mm palm ruler)
+python scripts/opsis_cli.py process "https://www.youtube.com/watch?v=StZCIDBKI-A" --has-hands --use-gpu --out-dir ./opsis_out
+
+# 3. Hand-free local product / turntable video (with automatic multi-cut slicing)
 python scripts/opsis_cli.py process --mp4 product_tour.mp4 --no-hands --slice-cuts --out-dir ./opsis_out
+
+# 4. Run the reproducible Opsis benchmark suite & unit tests
+python scripts/benchmark_opsis.py
+pytest -v
 ```
-
----
-
-## Roadmap & SOTA Bricks Integration
-
-See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full architecture roadmap, including:
-* **VGGT / MASt3R** feed-forward camera-motion / object-rotation inversion from multi-frame masked crops
-* **EasyHOI / HOLD** contact-constrained hand-object pose refinement (when `has_hands = True`)
-* Cross-cut visual + semantic object re-identification across multi-shot YouTube videos
-* Direct plug-and-play export back into **Praxis**
 
 ---
 
@@ -78,21 +87,26 @@ See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full architecture roadmap, incl
 ```text
 Opsis/
 ├── AGENTS.md                              # Engineering directives & metric invariants
+├── pyproject.toml                         # Installable `opsis` library packaging
 ├── README.md                              # Project overview & quickstart
 ├── requirements.txt                       # Core Python dependencies
 ├── start_web_browser.bat / .sh            # One-click Opsis Studio launchers (port 8065)
+├── opsis/                                 # Canonical installable Python library (SOTA bricks)
 ├── docs/
-│   └── ROADMAP.md                         # Core concepts, multi-cut Re-ID & VGGT/EasyHOI roadmap
+│   ├── ARCHITECTURE.md                    # 7-stage pipeline, SOTA brick matrix & Praxis bridge
+│   ├── BENCHMARK.md                       # Reproducible quantitative Opsis benchmarks
+│   ├── SOURCES_AND_PROVENANCE.md          # Corpus, foundation model & library attribution
+│   ├── ROADMAP.md                         # Milestones & evolution
+│   └── benchmarks/                        # Machine-readable benchmark JSON outputs
 ├── notebooks/
-│   └── opsis_object_extraction_gpu.ipynb  # Colab GPU batch video -> 3D object extractor
+│   └── opsis_object_extraction_gpu.ipynb  # Autonomous Colab GPU extractor (`MyDrive/Opsis_*`)
 ├── scripts/
-│   └── opsis_cli.py                       # Headless Video-to-3D-Object CLI (--has-hands / --no-hands)
+│   ├── opsis_cli.py                       # Headless Video-to-3D-Object CLI (--has-hands / --no-hands)
+│   └── benchmark_opsis.py                 # Reproducible Opsis benchmark runner
 ├── src/
 │   ├── ingestion/                         # 0-cut shot slicer & 5-gate input validator
-│   ├── pose_extraction/                   # Object Solver, Hunyuan3D/SF3D, SAM-2, multi-view baker
-│   ├── dynamics/                          # Florence-2, Gemini Vision, Web physical grounding, Scene Registry
 │   └── studio/                            # Opsis Studio FastAPI backend & 3-pane Three.js frontend
-└── tests/                                 # Unit test suite
+└── tests/                                 # Mirrored pytest unit test suite
 ```
 
 ## License

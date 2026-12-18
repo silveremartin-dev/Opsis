@@ -1,0 +1,101 @@
+{
+  "engine": "Opsis Video-to-3D-Object",
+  "metric_scale_graph": {
+    "num_scenarios": 5,
+    "mean_error_before_pct": 76.33,
+    "mean_error_after_pct": 7.51,
+    "avg_latency_ms": 0.572,
+    "scenarios": [
+      {
+        "scenario": "unboxing_box_and_knife",
+        "gt_mm": 91.0,
+        "prior_mm": 60.0,
+        "solved_mm": 86.6,
+        "err_before_pct": 34.1,
+        "err_after_pct": 4.8
+      },
+      {
+        "scenario": "spray_can_and_jar",
+        "gt_mm": 110.0,
+        "prior_mm": 60.0,
+        "solved_mm": 103.1,
+        "err_before_pct": 45.5,
+        "err_after_pct": 6.3
+      },
+      {
+        "scenario": "padlock_and_key",
+        "gt_mm": 52.0,
+        "prior_mm": 120.0,
+        "solved_mm": 57.1,
+        "err_before_pct": 130.8,
+        "err_after_pct": 9.8
+      },
+      {
+        "scenario": "controller_and_dongle",
+        "gt_mm": 45.0,
+        "prior_mm": 100.0,
+        "solved_mm": 49.2,
+        "err_before_pct": 122.2,
+        "err_after_pct": 9.3
+      },
+      {
+        "scenario": "keyboard_and_mouse",
+        "gt_mm": 118.0,
+        "prior_mm": 60.0,
+        "solved_mm": 109.4,
+        "err_before_pct": 49.2,
+        "err_after_pct": 7.3
+      }
+    ]
+  },
+  "cross_cut_reid": {
+    "backend": "hsv_lab_shape",
+    "input_shot_tracks": 6,
+    "expected_global_objects": 4,
+    "predicted_global_objects": 5,
+    "exact_cluster_match": false,
+    "cross_video_false_merges": 0,
+    "latency_ms": 365.48
+  },
+  "multiview_and_baking": {
+    "multiview_backend": "opencv_sfm",
+    "num_views": 4,
+    "coverage_score": 1.0,
+    "orbit_inversion_ms": 149.13,
+    "six_face_bake_ms": 42.57,
+    "baked_views": 6
+  },
+  "hoi_contact_refiner": {
+    "frames": 60,
+    "mean_penetration_before_mm": 10.765,
+    "mean_penetration_after_mm": 0.09,
+    "penetration_reduction_pct": 99.2,
+    "ms_per_frame": 0.823
+  },
+  "real_model_corpus_qa": {
+    "hunyuan3d": {
+      "count": 18,
+      "certified_count": 16,
+      "mean_qa_score": 0.734,
+      "mean_dim_accuracy": 0.905,
+      "mean_faces": 42580,
+      "watertight_pct": 0.0
+    },
+    "sf3d": {
+      "count": 18,
+      "certified_count": 16,
+      "mean_qa_score": 0.735,
+      "mean_dim_accuracy": 0.908,
+      "mean_faces": 30901,
+      "watertight_pct": 0.0
+    },
+    "workpiece": {
+      "count": 18,
+      "certified_count": 16,
+      "mean_qa_score": 0.735,
+      "mean_dim_accuracy": 0.907,
+      "mean_faces": 42580,
+      "watertight_pct": 0.0
+    }
+  }
+}
