@@ -167,6 +167,12 @@
         <div class="video-wrap">
           <video id="videoPlayer" playsinline muted></video>
           <canvas id="videoOverlayCanvas"></canvas>
+          <div style="position:absolute; top:8px; left:8px; z-index:15; display:flex; gap:6px;">
+            <label class="pill" style="border-color:#38bdf8; color:#7dd3fc; background:rgba(15,23,42,0.88);" title="Show or hide 2D object bounding boxes overlaid on the video">
+              <input type="checkbox" id="chkShowVideoBoxes" checked style="accent-color:#38bdf8;">
+              <span>2D Boxes</span>
+            </label>
+          </div>
         </div>
         <div style="display:flex; flex-direction:column; gap:6px;">
           <div style="display:flex; justify-content:space-between; font-family:monospace; font-size:10px; color:#94a3b8;">
@@ -179,10 +185,6 @@
             <button id="btnPrevFrame" class="btn">-1f</button>
             <button id="btnPlayPause" class="btn btn-primary">▶ Play</button>
             <button id="btnNextFrame" class="btn">+1f</button>
-            <label class="pill" style="margin-left:auto; border-color:#38bdf8; color:#7dd3fc;" title="Toggle synchronized 2D object bounding-box overlay on the video">
-              <input type="checkbox" id="chkShowVideoBoxes" checked style="accent-color:#38bdf8;">
-              <span>2D Boxes</span>
-            </label>
           </div>
         </div>
         <div class="card">
@@ -589,8 +591,32 @@
 
     let _lastDrawnVideoBoxes = [];
 
+    function _bboxFromObbOrRect(raw) {
+      if (!Array.isArray(raw) || !raw.length) return null;
+      // Case 1: flat [x1, y1, x2, y2]
+      if (raw.length === 4 && typeof raw[0] === 'number') {
+        return raw.map(Number);
+      }
+      // Case 2: 8-corner projected 3D OBB [[u, v], ...]
+      if (Array.isArray(raw[0]) && raw[0].length >= 2) {
+        let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
+        for (const pt of raw) {
+          if (!Array.isArray(pt) || pt.length < 2) continue;
+          const u = Number(pt[0]), v = Number(pt[1]);
+          if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+          if (u < x1) x1 = u; if (u > x2) x2 = u;
+          if (v < y1) y1 = v; if (v > y2) y2 = v;
+        }
+        if (x2 > x1 && y2 > y1) {
+          return [Math.max(0.0, x1), Math.max(0.0, y1), Math.min(1.0, x2), Math.min(1.0, y2)];
+        }
+      }
+      return null;
+    }
+
     function _projectPosDimsToNorm2D(pos, dims, intr) {
-      if (!pos || pos.length < 3 || Math.abs(pos[2]) < 1e-2) return null;
+      // Only project real metric 3D poses (reject [0, 0, 0] placeholders)
+      if (!pos || pos.length < 3 || Math.abs(pos[2]) < 50.0) return null;
       const w = (videoPlayer && videoPlayer.videoWidth) || (intr && intr.cx ? intr.cx * 2 : 1280);
       const h = (videoPlayer && videoPlayer.videoHeight) || (intr && intr.cy ? intr.cy * 2 : 720);
       const fx = (intr && intr.fx) || (w * 0.9);
@@ -600,10 +626,11 @@
       const z = Math.abs(pos[2]);
       const bwMm = Array.isArray(dims) ? Math.max(dims[0] || 60, dims[1] || 60) : (dims && dims.width ? Math.max(dims.width, dims.depth || 40) : 70);
       const bhMm = Array.isArray(dims) ? (dims[2] || dims[1] || 60) : (dims && dims.height ? dims.height : 70);
+      // Camera coordinates: +X right, +Y down (or centered); clamp tightly inside [0, 1]
       const u = cx + (pos[0] * fx) / z;
-      const v = cy - (pos[1] * fy) / z;
-      const halfW = Math.max(24, (bwMm * 0.55 * fx) / z);
-      const halfH = Math.max(24, (bhMm * 0.55 * fy) / z);
+      const v = cy + (pos[1] * fy) / z;
+      const halfW = Math.max(18, (bwMm * 0.5 * fx) / z);
+      const halfH = Math.max(18, (bhMm * 0.5 * fy) / z);
       const x1 = Math.max(0.01, Math.min(0.98, (u - halfW) / w));
       const y1 = Math.max(0.01, Math.min(0.98, (v - halfH) / h));
       const x2 = Math.max(x1 + 0.02, Math.min(0.99, (u + halfW) / w));
@@ -632,27 +659,22 @@
         const isSel = (selectedObjectIdx === i);
         if (!active && !isSel) return;
 
+        // Strictly use REAL 2D observations or real metric 3D projections — never invent fake offset boxes
         let bb = null;
         if (i === 0) {
-          if (Array.isArray(f.wp_bbox_2d) && f.wp_bbox_2d.length === 4) {
-            bb = f.wp_bbox_2d;
-          } else if (f.workpiece_pos) {
-            bb = _projectPosDimsToNorm2D(f.workpiece_pos, o.dims_mm || currentTrajectory.workpiece_dims_mm, intr);
-          }
+          bb = _bboxFromObbOrRect(f.wp_bbox_2d)
+            || _projectPosDimsToNorm2D(f.workpiece_pos, o.dims_mm || currentTrajectory.workpiece_dims_mm, intr);
         } else {
           const traj = o.trajectory_6dof || [];
           const st = traj[idx];
-          if (st && st.visible && st.pos) {
-            bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
-          } else if (Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
+          if (Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
             const vw = videoPlayer.videoWidth || 1280, vh = videoPlayer.videoHeight || 720;
             const normNeeded = o.best_bbox.some(v => v > 1.5);
             bb = normNeeded
               ? [o.best_bbox[0] / vw, o.best_bbox[1] / vh, o.best_bbox[2] / vw, o.best_bbox[3] / vh]
               : o.best_bbox;
-          } else if (f.workpiece_pos) {
-            const offX = ((i % 2 === 1) ? 1 : -1) * 120;
-            bb = _projectPosDimsToNorm2D([f.workpiece_pos[0] + offX, f.workpiece_pos[1], f.workpiece_pos[2]], o.dims_mm, intr);
+          } else if (st && st.visible && st.pos) {
+            bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
           }
         }
         if (!bb) return;
