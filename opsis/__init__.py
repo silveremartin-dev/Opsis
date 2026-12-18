@@ -1,6 +1,11 @@
 """Opsis — Autonomous Monocular Video-to-3D Object Discovery & Reconstruction."""
 
+from opsis.grounded_sam2_detector import (
+    estimate_metric_intrinsics_depth_pro,
+    estimate_per_object_metric_depths,
+)
 from opsis.hoi_contact_refiner import refine_hoi_contact_poses
+from opsis.mesh_qa import audit_reconstructed_object_3d
 from opsis.metric_scale_graph import ScaleNodeInput, solve_scene_relative_scales
 from opsis.multiview_geometry import (
     MultiViewGeometryResult,
@@ -8,6 +13,11 @@ from opsis.multiview_geometry import (
     estimate_multiview_orbit_geometry,
     order_crops_for_six_face_baking,
 )
+from opsis.object_3d_plugins import (
+    reconstruct_object_3d_multiview,
+    reconstruct_object_3d_with_plugins,
+)
+from opsis.object_mesh_3d_gen import export_coacd_collision_parts
 from opsis.object_solver import (
     ObjectObservation,
     ObjectTrack,
@@ -23,7 +33,14 @@ from opsis.scene_object_registry import (
     _semantic_object_family,
     infer_role_and_function,
 )
-from opsis.visual_object_identifier import VisualObjectIdentifier
+from opsis.segmentation_backends import (
+    compute_semantic_hand_mask,
+    refine_object_cutout_rgba,
+)
+from opsis.visual_object_identifier import (
+    VisualObjectIdentifier,
+    build_multiview_contact_sheet,
+)
 from opsis.visual_reid import (
     compute_object_visual_embedding,
     cosine_similarity,
@@ -49,6 +66,15 @@ __all__ = [
     "ScaleNodeInput",
     "solve_scene_relative_scales",
     "refine_hoi_contact_poses",
+    "compute_semantic_hand_mask",
+    "refine_object_cutout_rgba",
+    "reconstruct_object_3d_with_plugins",
+    "reconstruct_object_3d_multiview",
+    "export_coacd_collision_parts",
+    "estimate_metric_intrinsics_depth_pro",
+    "estimate_per_object_metric_depths",
+    "audit_reconstructed_object_3d",
+    "build_multiview_contact_sheet",
     "DynamicSceneObjectRegistry",
     "SceneObjectRecord",
     "infer_role_and_function",

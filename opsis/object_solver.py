@@ -136,6 +136,8 @@ def discover_scene_object_tracks(
     lh_2d_seq: Optional[List] = None,
     sample_interval_sec: float = 1.0,
     max_objects: int = 6,
+    has_hands: bool = True,
+    use_gpu: bool = False,
 ) -> List[ObjectTrack]:
     """
     Stage 1: Scans the full video periodically to discover all distinct foreground
@@ -143,6 +145,8 @@ def discover_scene_object_tracks(
     lifecycle `[frame_appear, frame_disappear]`, and classifies each track as
     manipulated vs static tabletop.
     """
+    from opsis.segmentation_backends import compute_semantic_hand_mask, refine_object_cutout_rgba
+
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ValueError(f"Cannot open video: {video_path}")
@@ -177,9 +181,11 @@ def discover_scene_object_tracks(
                 break
             H, W = frame.shape[:2]
             small = cv2.resize(frame, (320, 180))
-            skin = _segment_hand_skin_mask(small)
+            rh_f = rh_2d_seq[f_idx] if (rh_2d_seq and f_idx < len(rh_2d_seq)) else None
+            lh_f = lh_2d_seq[f_idx] if (lh_2d_seq and f_idx < len(lh_2d_seq)) else None
+            skin, _ = compute_semantic_hand_mask(small, has_hands=has_hands, rh_2d=rh_f, lh_2d=lh_f)
 
-            # Foreground object candidate mask: edges + motion/bg-diff minus hand skin
+            # Foreground object candidate mask: edges + motion/bg-diff minus semantic hand mask
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             edges = cv2.Canny(gray, 55, 140)
             if bg_median is not None:
@@ -187,13 +193,12 @@ def discover_scene_object_tracks(
                 fg = cv2.bitwise_or(edges, (diff > 24).astype(np.uint8) * 255)
             else:
                 fg = edges
-            fg = cv2.bitwise_and(fg, cv2.bitwise_not(skin))
+            if has_hands and np.any(skin > 0):
+                fg = cv2.bitwise_and(fg, cv2.bitwise_not(skin))
             fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
             fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
             contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            rh_f = rh_2d_seq[f_idx] if (rh_2d_seq and f_idx < len(rh_2d_seq)) else None
-            lh_f = lh_2d_seq[f_idx] if (lh_2d_seq and f_idx < len(lh_2d_seq)) else None
 
             frame_obs: List[ObjectObservation] = []
             for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:8]:
@@ -202,8 +207,8 @@ def discover_scene_object_tracks(
                 if area_norm < 0.008 or area_norm > 0.55:
                     continue
                 bbox = (x / 320.0, y / 180.0, (x + bw) / 320.0, (y + bh) / 180.0)
-                near_hand, hand_ov = _hand_proximity_for_bbox(bbox, rh_f, lh_f)
-                # Full-res crop + sharpness + alpha mask (hand pixels removed)
+                near_hand, hand_ov = _hand_proximity_for_bbox(bbox, rh_f, lh_f) if has_hands else ("NONE", 0.0)
+                # Full-res crop + sharpness + alpha mask (hand pixels removed only when has_hands=True)
                 px1, py1 = max(0, int(bbox[0] * W)), max(0, int(bbox[1] * H))
                 px2, py2 = min(W, int(bbox[2] * W)), min(H, int(bbox[3] * H))
                 if px2 - px1 < 16 or py2 - py1 < 16:
@@ -211,7 +216,7 @@ def discover_scene_object_tracks(
                 crop_bgr = frame[py1:py2, px1:px2]
                 crop_gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
                 sharpness = float(cv2.Laplacian(crop_gray, cv2.CV_64F).var())
-                crop_skin = _segment_hand_skin_mask(crop_bgr)
+                crop_skin, _ = compute_semantic_hand_mask(crop_bgr, has_hands=has_hands)
                 alpha = np.where(crop_skin > 0, 0, 255).astype(np.uint8)
                 crop_rgba = np.dstack([cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB), alpha])
                 skin_frac = float(np.mean(crop_skin > 0))

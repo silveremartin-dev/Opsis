@@ -45,9 +45,19 @@ def test_visual_embedding_discriminates_colors_and_reids_across_cuts():
     )
 
     merged, backend = reidentify_objects_multimodal([
-        {"shot_id": "shot_1", "tracks": [tr1]},
-        {"shot_id": "shot_2", "tracks": [tr2, tr3]},
+        {"shot_id": "yt_VID1_shot1", "tracks": [tr1]},
+        {"shot_id": "yt_VID1_shot2", "tracks": [tr2, tr3]},
     ], use_gpu=False)
     assert backend == "hsv_lab_shape"
     assert len(merged) == 2
     assert max(len(m["shots"]) for m in merged) == 2
+
+
+def test_reid_never_merges_distinct_parent_videos():
+    tr_a = ObjectTrack("obj_0", "scene_object_0", True, "RH", 0, 100, 0.0, 3.0, 0.05)
+    tr_b = ObjectTrack("obj_0", "scene_object_0", True, "RH", 0, 100, 0.0, 3.0, 0.05)
+    merged, _ = reidentify_objects_multimodal([
+        {"shot_id": "yt_VIDEO_A_shot1", "tracks": [tr_a]},
+        {"shot_id": "yt_VIDEO_B_shot1", "tracks": [tr_b]},
+    ], use_gpu=False)
+    assert len(merged) == 2

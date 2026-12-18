@@ -66,14 +66,26 @@ def _decimate_to_target_faces(
     max_faces: int = 20000,
 ) -> tuple:
     """
-    Fast pure-NumPy spatial voxel-clustering decimation guaranteeing every exported 3D `.obj`
-    stays <= ~20,000 crisp triangles (~1-2 MB) for instant 60 FPS rendering in Praxis Studio
-    and fast MuJoCo collision loading (never 100+ MB raw marching-cubes dumps).
+    Decimates dense reconstructed meshes to `<= max_faces` triangles for 60 FPS
+    Studio rendering and fast MuJoCo collision loading:
+      1. Primary: `pyfqmr` Fast Quadric Mesh Reduction (preserves manifold topology & sharp silhouettes)
+      2. Fallback: Pure-NumPy spatial voxel-clustering decimation
     """
     if len(faces) <= max_faces:
         return verts, faces
+    try:
+        import pyfqmr
+
+        simplifier = pyfqmr.Simplify()
+        simplifier.setMesh(np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int32))
+        simplifier.simplify_mesh(target_count=int(max_faces), aggressiveness=7, preserve_border=True, verbose=0)
+        nv, nf, _ = simplifier.getMesh()
+        if len(nf) >= 12:
+            return np.asarray(nv, dtype=np.float64), np.asarray(nf, dtype=np.int64)
+    except Exception:
+        pass
+
     ext = float(np.max(verts.max(0) - verts.min(0)))
-    # Choose grid resolution proportional to sqrt(max_faces)
     grid_n = max(48.0, min(110.0, float(np.sqrt(max_faces * 0.45))))
     voxel = max(ext / grid_n, 1e-4)
     q_idx = np.floor((verts - verts.min(0)) / voxel).astype(np.int64)
@@ -89,6 +101,38 @@ def _decimate_to_target_faces(
     nf_sorted = np.sort(nf, axis=1)
     _, u_idx = np.unique(nf_sorted, axis=0, return_index=True)
     return new_verts, nf[u_idx]
+
+
+def export_coacd_collision_parts(
+    obj_path: str,
+    out_obj_path: Optional[str] = None,
+    threshold: float = 0.05,
+    max_convex_hull: int = 16,
+) -> Optional[str]:
+    """
+    Optional Praxis/MuJoCo bridge brick: decomposes a concave 3D mesh (e.g. padlock
+    shackle, mug handle, controller grips) into convex collision hulls using `coacd`
+    and exports a combined `*_collision.obj` file. Returns the output path or `None`.
+    """
+    if not obj_path or not os.path.isfile(obj_path):
+        return None
+    try:
+        import coacd
+
+        mesh = trimesh.load(obj_path, force="mesh")
+        if mesh.is_empty or len(mesh.faces) < 4:
+            return None
+        c_mesh = coacd.Mesh(np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces, dtype=np.int32))
+        parts = coacd.run_coacd(c_mesh, threshold=float(threshold), max_convex_hull=int(max_convex_hull))
+        if not parts:
+            return None
+        combined = trimesh.util.concatenate([trimesh.Trimesh(vertices=v, faces=f, process=False) for v, f in parts])
+        dst = out_obj_path or (os.path.splitext(obj_path)[0] + "_collision.obj")
+        combined.export(dst)
+        print(f"  [CoACD] Exported {len(parts)} convex collision hulls -> {os.path.basename(dst)}", flush=True)
+        return dst
+    except Exception:
+        return None
 
 
 def _write_textured_obj(

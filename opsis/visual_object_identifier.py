@@ -39,9 +39,13 @@ def _load_local_dotenv() -> None:
     Loads KEY=VALUE pairs into `os.environ` only if not already set in the shell.
     Never logs or echoes secret values.
     """
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    env_path = os.path.join(repo_root, ".env")
-    if not os.path.isfile(env_path):
+    candidates = [
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env")),
+        os.path.abspath(os.path.join(os.getcwd(), ".env")),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".env")),
+    ]
+    env_path = next((p for p in candidates if os.path.isfile(p)), None)
+    if not env_path:
         return
     try:
         with open(env_path, "r", encoding="utf-8") as f:
@@ -56,6 +60,46 @@ def _load_local_dotenv() -> None:
                     os.environ[key] = val
     except Exception:
         pass
+
+
+def build_multiview_contact_sheet(
+    crops_rgba: List[np.ndarray],
+    tile_size: int = 320,
+    max_views: int = 4,
+) -> Optional[bytes]:
+    """
+    Composites up to `max_views` harvested RGBA object crops into a crisp 2x2
+    white-background JPEG contact sheet so VLM models (Gemini Vision / Google Vision)
+    observe front, side, and back angles in a single multimodal call.
+    """
+    valid = [
+        c for c in (crops_rgba or [])
+        if c is not None and getattr(c, "ndim", 0) == 3 and c.shape[0] >= 12 and c.shape[1] >= 12
+    ][:max_views]
+    if not valid:
+        return None
+
+    cols = 2 if len(valid) > 1 else 1
+    rows = 2 if len(valid) > 2 else 1
+    canvas = np.full((rows * tile_size, cols * tile_size, 3), 248, dtype=np.uint8)
+
+    for idx, crop in enumerate(valid):
+        r, c = idx // cols, idx % cols
+        rgb = crop[:, :, :3].astype(np.float32)
+        if crop.shape[2] == 4:
+            alpha = crop[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = rgb * alpha + 248.0 * (1.0 - alpha)
+        bgr = cv2.cvtColor(np.clip(rgb, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+        h_c, w_c = bgr.shape[:2]
+        scale = min((tile_size - 16) / max(w_c, 1), (tile_size - 16) / max(h_c, 1))
+        nw, nh = max(1, int(round(w_c * scale))), max(1, int(round(h_c * scale)))
+        resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        y0 = r * tile_size + (tile_size - nh) // 2
+        x0 = c * tile_size + (tile_size - nw) // 2
+        canvas[y0 : y0 + nh, x0 : x0 + nw] = resized
+
+    ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    return bytes(buf) if ok else None
 
 
 @dataclass
@@ -575,4 +619,36 @@ class VisualObjectIdentifier:
                 "serpapi_google_lens": bool(self.serpapi_api_key),
                 "gemini_vision": bool(self.gemini_api_key),
             },
+        }
+
+    def identify_from_multiview_crops(
+        self,
+        crops_rgba: List[np.ndarray],
+        hint_label: str = "",
+        allow_web_lookup: bool = True,
+    ) -> Optional[Dict]:
+        """
+        Identifies an object from a 2x2 multi-angle contact sheet of its harvested
+        RGBA crops so VLM providers see both brand/logo faces and side thickness in
+        a single call. Returns `None` if no live provider succeeds (caller falls back
+        to `identify_and_ground`).
+        """
+        sheet_jpeg = build_multiview_contact_sheet(crops_rgba, tile_size=320, max_views=4)
+        if not sheet_jpeg:
+            return None
+
+        match = (
+            self._query_gemini_vision(sheet_jpeg, keyframe_idx=0)
+            or self._query_google_vision_web_detection(sheet_jpeg, keyframe_idx=0)
+        )
+        if match is None:
+            return None
+        match.provider = f"{match.provider}_multiview"
+        resolver = PhysicalSpecResolver(allow_web_lookup=allow_web_lookup)
+        primary_entry = self._ground_single(match, resolver)
+        return {
+            "visual_match": primary_entry["visual_match"],
+            "physical_spec": primary_entry["physical_spec"],
+            "objects": [primary_entry],
+            "multiview_contact_sheet": True,
         }

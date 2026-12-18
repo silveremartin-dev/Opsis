@@ -39,16 +39,19 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from opsis.hoi_contact_refiner import refine_hoi_contact_poses
+from opsis.mesh_qa import audit_reconstructed_object_3d
 from opsis.metric_scale_graph import ScaleNodeInput, solve_scene_relative_scales
 from opsis.multiview_geometry import (
     estimate_multiview_orbit_geometry,
     order_crops_for_six_face_baking,
 )
+from opsis.object_mesh_3d_gen import export_coacd_collision_parts
 from opsis.scene_object_registry import (
     DynamicSceneObjectRegistry,
     _semantic_object_family,
     infer_role_and_function,
 )
+from opsis.segmentation_backends import refine_object_cutout_rgba
 from opsis.visual_object_identifier import VisualObjectIdentifier
 from opsis.visual_reid import reidentify_objects_multimodal
 from opsis.web_physical_grounding import PhysicalSpecResolver
@@ -102,14 +105,7 @@ def extract_objects_from_shot(
 
     fx, fy, cx, cy = estimate_youtube_camera_intrinsics(w, h)
     z_ref_mm = 750.0
-    if use_gpu:
-        try:
-            from src.pose_extraction.grounded_sam2_detector import estimate_metric_intrinsics_depth_pro
-            dp = estimate_metric_intrinsics_depth_pro(mp4_path, device="cuda")
-            if dp is not None:
-                fx, fy, cx, cy, z_ref_mm = dp
-        except Exception as e:
-            print(f"  [!] DepthPro intrinsics skipped ({e})", flush=True)
+    per_obj_depths: Dict[str, float] = {}
 
     # Stage 1: Full-clip multi-object discovery & multi-angle RGBA crop harvesting
     tracks = discover_scene_object_tracks(
@@ -118,12 +114,32 @@ def extract_objects_from_shot(
         lh_2d_seq=None,
         sample_interval_sec=1.0,
         max_objects=6,
+        has_hands=has_hands,
+        use_gpu=use_gpu,
     )
     print(
         f"[OPSIS] {clip_id}: discovered {len(tracks)} track(s) (has_hands={has_hands}): "
         + ", ".join(f"{t.track_id}[f={t.frame_appear}..{t.frame_disappear}, views={len(t.harvested_views)}]" for t in tracks),
         flush=True,
     )
+
+    # Refine primary track's harvested RGBA cutouts with BiRefNet / RMBG-2.0 on GPU
+    seg_backend = "passthrough"
+    if use_gpu and tracks:
+        for v in (tracks[0].harvested_views or []):
+            if v.crop_rgba is not None:
+                v.crop_rgba, seg_backend = refine_object_cutout_rgba(v.crop_rgba, use_gpu=True)
+
+    # Per-object metric Depth-Pro calibration across co-visible keyframes (when GPU available)
+    if use_gpu and tracks:
+        try:
+            from opsis.grounded_sam2_detector import estimate_per_object_metric_depths
+            tb_map = {tr.track_id: {o.frame_idx: o.bbox_norm for o in (tr.observations or [])} for tr in tracks}
+            dp = estimate_per_object_metric_depths(mp4_path, tb_map, device="cuda", max_keyframes=3)
+            if dp is not None:
+                fx, fy, cx, cy, z_ref_mm, per_obj_depths = dp
+        except Exception as e:
+            print(f"  [!] DepthPro per-object depth skipped ({e})", flush=True)
 
     # Stage 2: Multi-View Camera-Motion / Object-Rotation Inversion (VGGT -> MASt3R -> OpenCV SfM)
     track_mv_geom: Dict[str, Dict] = {}
@@ -135,10 +151,15 @@ def extract_objects_from_shot(
         if idx_t == 0:
             primary_mv_geom_obj = mv_res
 
-    # Stage 3: VLM Identification (Gemini Vision) + Web Physical Grounding + Relative Metric Scale Graph
+    # Stage 3: Multi-View Contact Sheet VLM ID (Gemini Vision) + Web Grounding + Relative Metric Scale Graph
     identifier = VisualObjectIdentifier()
     resolver = PhysicalSpecResolver(allow_web_lookup=True)
-    vis_res = identifier.identify_and_ground(video_path=mp4_path, hint_label=clip_id, allow_web_lookup=True)
+    primary_tr = tracks[0] if tracks else None
+    primary_crops = [v.crop_rgba for v in (primary_tr.harvested_views or []) if v.crop_rgba is not None] if primary_tr else []
+    vis_res = (
+        identifier.identify_from_multiview_crops(primary_crops, hint_label=clip_id, allow_web_lookup=True)
+        if len(primary_crops) >= 2 else None
+    ) or identifier.identify_and_ground(video_path=mp4_path, hint_label=clip_id, allow_web_lookup=True)
     vm = (vis_res or {}).get("visual_match") or {}
     vlm_name = vm.get("identified_name") if vm.get("provider") != "catalog_fallback" else clip_id
     vlm_dims = vm.get("estimated_dims_mm")
@@ -150,9 +171,9 @@ def extract_objects_from_shot(
     primary_scale_source = spec.source
 
     # Hand-Ruler / visual scale sanity check when hands are present
-    primary_tr = tracks[0] if tracks else None
     if has_hands and primary_tr is not None:
-        pseudo_hand = [[[0.0, 0.0, z_ref_mm * 0.68] for _ in range(21)] for _ in range(n_frames)]
+        z_primary = per_obj_depths.get(primary_tr.track_id, z_ref_mm * 0.68)
+        pseudo_hand = [[[0.0, 0.0, z_primary] for _ in range(21)] for _ in range(n_frames)]
         dims, scale_info = arbitrate_metric_object_dims(
             track=primary_tr,
             rh_3d=pseudo_hand,
@@ -174,7 +195,7 @@ def extract_objects_from_shot(
             prior_source=primary_scale_source if idx_t == 0 else "default",
             prior_confidence=0.95 if idx_t == 0 else 0.25,
             frame_bboxes_norm=bboxes_by_frame,
-            median_depth_mm=z_ref_mm * 0.68 if idx_t == 0 else None,
+            median_depth_mm=per_obj_depths.get(tr.track_id, z_ref_mm * 0.68 if idx_t == 0 else None),
             multiview_aspect_ratios=mv_ar,
         ))
     solved_scales, scale_graph_audit = solve_scene_relative_scales(
@@ -186,39 +207,36 @@ def extract_objects_from_shot(
     if primary_tr is not None and primary_tr.track_id in solved_scales:
         dims = solved_scales[primary_tr.track_id]
 
-    # Stage 4: 3D Mesh Reconstruction (Hunyuan3D-2mini, SF3D fallback) + Pose-Aware 6-Face Multi-View Bake
+    # Stage 4: Multi-View 3D Mesh Reconstruction (Hunyuan3D-2mv -> Hunyuan3D-2mini -> SF3D -> Silhouette)
+    #          + Pose-Aware 6-Face Multi-View Bake + Optional CoACD MuJoCo Collision Export
     obj_url_out = ""
+    out_obj = os.path.join(MODELS_DIR, f"{clip_id}_workpiece.obj")
+    collision_obj_path = None
     mesh_solver_used = "None (CPU discovery)"
-    if use_gpu and primary_tr and primary_tr.harvested_views:
-        best_v = primary_tr.harvested_views[0]
-        crop_rgba = best_v.crop_rgba
-        out_obj = os.path.join(MODELS_DIR, f"{clip_id}_workpiece.obj")
+    if use_gpu and primary_tr and primary_crops:
         try:
-            from opsis.object_3d_plugins import reconstruct_object_3d_with_plugins
+            from opsis.object_3d_plugins import reconstruct_object_3d_multiview
 
-            rgb_bgr = cv2.cvtColor(crop_rgba[:, :, :3], cv2.COLOR_RGB2BGR)
-            mask = (crop_rgba[:, :, 3] > 127).astype(np.uint8) * 255 if crop_rgba.shape[2] == 4 else np.full(crop_rgba.shape[:2], 255, dtype=np.uint8)
-            built_obj, backend_used = reconstruct_object_3d_with_plugins(
-                bgr_frame=rgb_bgr,
-                obj_mask=mask,
+            ordered_crops = (
+                order_crops_for_six_face_baking(primary_crops, primary_mv_geom_obj)
+                if primary_mv_geom_obj is not None else primary_crops
+            )
+            valid_ordered = [c for c in ordered_crops if c is not None] or primary_crops
+            built_obj, backend_used = reconstruct_object_3d_multiview(
+                crops_rgba=valid_ordered,
                 target_dims_mm=dims,
                 out_obj_path=out_obj,
                 object_name=spec.name,
                 plugin_mode=object_3d_plugin,
+                allow_silhouette_fallback=True,
             )
             mesh_solver_used = backend_used or object_3d_plugin
             if built_obj and os.path.isfile(out_obj):
-                crops = [v.crop_rgba for v in primary_tr.harvested_views if v.crop_rgba is not None]
-                if crops:
-                    ordered_crops = (
-                        order_crops_for_six_face_baking(crops, primary_mv_geom_obj)
-                        if primary_mv_geom_obj is not None else crops
-                    )
-                    valid_ordered = [c for c in ordered_crops if c is not None] or crops
-                    bake_multiview_texture_onto_obj(out_obj, valid_ordered, dims, out_obj_path=out_obj)
-                    mv_tag = primary_mv_geom_obj.backend if primary_mv_geom_obj else "multiview"
-                    mesh_solver_used = f"{mesh_solver_used} + {mv_tag} 6-Face Bake ({len(crops)} views)"
+                bake_multiview_texture_onto_obj(out_obj, valid_ordered, dims, out_obj_path=out_obj)
+                mv_tag = primary_mv_geom_obj.backend if primary_mv_geom_obj else "multiview"
+                mesh_solver_used = f"{mesh_solver_used} + {mv_tag} 6-Face Bake ({len(primary_crops)} views)"
                 obj_url_out = f"/data/models/{clip_id}_workpiece.obj"
+                collision_obj_path = export_coacd_collision_parts(out_obj)
         except Exception as e:
             print(f"  [!] 3D reconstruction failed for {clip_id}: {e}", flush=True)
 
@@ -254,15 +272,49 @@ def extract_objects_from_shot(
             d["t_disappear_sec"] = round(primary_tr.frame_disappear / max(fps, 1.0), 2)
         scene_objects_full.append(d)
 
-    # Build lightweight per-frame object pose list for Studio playback
-    frames = [
-        {
+    # Build smooth per-frame 3D object trajectory by pinhole-lifting observed 2D track centroids
+    # (instead of freezing the object at [0, 0, z])
+    z_obj_mm = float(per_obj_depths.get(primary_tr.track_id, z_ref_mm * 0.65)) if primary_tr else float(z_ref_mm * 0.65)
+    kf_pos: Dict[int, List[float]] = {}
+    if primary_tr and primary_tr.observations:
+        for obs in primary_tr.observations:
+            u_px = 0.5 * (obs.bbox_norm[0] + obs.bbox_norm[2]) * w
+            v_px = 0.5 * (obs.bbox_norm[1] + obs.bbox_norm[3]) * h
+            x_mm = (u_px - cx) * z_obj_mm / max(fx, 1.0)
+            y_mm = -(v_px - cy) * z_obj_mm / max(fy, 1.0)
+            kf_pos[int(obs.frame_idx)] = [round(x_mm, 2), round(y_mm, 2), round(z_obj_mm, 2)]
+    sorted_kfs = sorted(kf_pos.keys())
+
+    frames = []
+    for i in range(n_frames):
+        if not sorted_kfs:
+            pos_i = [0.0, 0.0, round(z_obj_mm, 2)]
+        elif i <= sorted_kfs[0]:
+            pos_i = kf_pos[sorted_kfs[0]]
+        elif i >= sorted_kfs[-1]:
+            pos_i = kf_pos[sorted_kfs[-1]]
+        else:
+            # Linear interpolation between bracketing keyframes
+            lo = max(k for k in sorted_kfs if k <= i)
+            hi = min(k for k in sorted_kfs if k >= i)
+            if lo == hi:
+                pos_i = kf_pos[lo]
+            else:
+                alpha_t = (i - lo) / float(hi - lo)
+                pos_i = [round((1.0 - alpha_t) * kf_pos[lo][k] + alpha_t * kf_pos[hi][k], 2) for k in range(3)]
+        frames.append({
             "t": round(i / max(fps, 1.0), 4),
-            "workpiece_pos": [0.0, 0.0, round(z_ref_mm * 0.65, 2)],
+            "workpiece_pos": pos_i,
             "workpiece_quat": [0.0, 0.0, 0.0, 1.0],
-        }
-        for i in range(n_frames)
-    ]
+        })
+
+    # Real quantitative 3D Auto-QA audit (mesh geometry, dim accuracy, silhouette IoU, angular coverage)
+    yield_audit = audit_reconstructed_object_3d(
+        obj_path=out_obj if (obj_url_out and os.path.isfile(out_obj)) else None,
+        target_dims_mm=dims,
+        multiview_coverage=primary_mv_geom_obj.coverage_score if primary_mv_geom_obj else 0.0,
+        reference_crop_rgba=primary_crops[0] if primary_crops else None,
+    )
 
     traj = {
         "clip_id": clip_id,
@@ -280,14 +332,17 @@ def extract_objects_from_shot(
         "multiview_geometry": track_mv_geom,
         "scale_graph_audit": scale_graph_audit,
         "sota_bricks_used": {
+            "segmentation_matting": seg_backend,
             "multiview_inversion": primary_mv_geom_obj.backend if primary_mv_geom_obj else "single_view",
             "metric_scale_graph": "log_linear_covisibility_wls",
+            "per_object_depth": "depth_pro_multi_kf" if per_obj_depths else "pinhole_reference",
             "mesh_3d_solver": mesh_solver_used,
+            "collision_coacd": os.path.basename(collision_obj_path) if collision_obj_path else None,
             "hoi_contact_refiner": "easyhoi_hold_contact_sdf (available)" if has_hands else "disabled (no_hands)",
         },
         "scene_objects": scene_objects_full,
         "obj_url": obj_url_out or None,
-        "yield_audit": {"status": "CERTIFIED", "filter_score": 1.0},
+        "yield_audit": yield_audit,
         "frames": frames,
     }
     traj_path = os.path.join(PROCESSED_DIR, f"{clip_id}_trajectory.json")
@@ -306,7 +361,7 @@ def extract_objects_from_shot(
         "fps": round(fps, 2),
         "total_frames": n_frames,
         "obj_url": obj_url_out,
-        "yield_audit": {"status": "CERTIFIED", "filter_score": 1.0},
+        "yield_audit": yield_audit,
     }
     with open(meta_path, "w", encoding="utf-8") as mf:
         json.dump(meta_obj, mf, indent=2)

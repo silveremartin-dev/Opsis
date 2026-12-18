@@ -140,16 +140,30 @@ def _metric_scale_compatible(dims_a: Optional[Sequence[float]], dims_b: Optional
     return ratio <= max_ratio
 
 
+def _parent_video_key(shot_id: str) -> str:
+    """Extracts parent video identifier from a shot ID (e.g. `yt_ABC_shot1_0s_9s` -> `yt_ABC`)."""
+    s = (shot_id or "").strip()
+    if "_shot" in s:
+        return s.split("_shot")[0]
+    return s
+
+
+def _is_generic_placeholder(family: str) -> bool:
+    f = (family or "").lower().strip()
+    return f.startswith("scene_object") or f.startswith("object_") or f in ("", "object", "unknown", "workpiece")
+
+
 def reidentify_objects_multimodal(
     shot_tracks: List[Dict],
     use_gpu: bool = False,
-    visual_sim_thresh: float = 0.72,
-    same_family_visual_floor: float = 0.40,
+    visual_sim_thresh: float = 0.78,
+    same_family_visual_floor: float = 0.45,
 ) -> Tuple[List[Dict], str]:
     """
     Re-identifies physical objects across multiple 0-cut shots using fused:
+      - Parent-video grouping (never merges distinct YouTube videos unless explicitly same parent)
       - Visual embedding cosine similarity (DINOv2 on GPU, HSV+Lab+Shape fallback)
-      - Semantic family compatibility
+      - Semantic family compatibility (ignoring generic `scene_object_*` placeholders)
       - Metric scale compatibility (`<= 2.0x` max dimension ratio)
 
     Returns `(global_objects, reid_backend_used)`.
@@ -157,12 +171,15 @@ def reidentify_objects_multimodal(
     global_records: List[Dict] = []
     global_embs: List[Optional[np.ndarray]] = []
     global_dims: List[Optional[List[float]]] = []
+    global_parents: List[str] = []
     backend_used = "semantic_only"
 
     for entry in shot_tracks:
         shot_id = entry["shot_id"]
+        parent_key = _parent_video_key(shot_id)
         for tr in entry["tracks"]:
             fam = _semantic_object_family(tr.label)
+            generic_fam = _is_generic_placeholder(fam)
             crops = [v.crop_rgba for v in (tr.harvested_views or []) if getattr(v, "crop_rgba", None) is not None]
             emb, b_name = compute_object_visual_embedding(crops, use_gpu=use_gpu)
             if b_name != "none":
@@ -173,9 +190,12 @@ def reidentify_objects_multimodal(
             best_idx = None
             best_score = -1.0
             for idx, rec in enumerate(global_records):
+                # Only merge across shots belonging to the SAME parent video
+                if global_parents[idx] != parent_key:
+                    continue
                 if not _metric_scale_compatible(global_dims[idx], tr_dims):
                     continue
-                same_fam = (rec["family"] == fam)
+                same_fam = (not generic_fam) and (rec["family"] == fam)
                 sim = cosine_similarity(global_embs[idx], emb) if (global_embs[idx] is not None and emb is not None) else None
 
                 matched = False
@@ -184,7 +204,7 @@ def reidentify_objects_multimodal(
                     if same_fam and sim >= same_family_visual_floor:
                         matched = True
                         score = sim + 0.25
-                    elif not same_fam and sim >= visual_sim_thresh:
+                    elif sim >= visual_sim_thresh:
                         matched = True
                         score = sim
                 elif same_fam:
@@ -209,6 +229,7 @@ def reidentify_objects_multimodal(
             if best_idx is None:
                 global_records.append({
                     "global_object_id": f"opsis_obj_{len(global_records)}",
+                    "parent_video": parent_key,
                     "family": fam,
                     "label": tr.label,
                     "shots": [shot_rec],
@@ -219,6 +240,7 @@ def reidentify_objects_multimodal(
                 })
                 global_embs.append(emb)
                 global_dims.append(tr_dims)
+                global_parents.append(parent_key)
             else:
                 rec = global_records[best_idx]
                 rec["shots"].append(shot_rec)

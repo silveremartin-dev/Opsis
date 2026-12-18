@@ -356,7 +356,10 @@ def reconstruct_object_3d_with_plugins(
             return cad_res, "level1_cad_catalog"
 
     # Level 2: True 360-deg Generative Image-to-3D plugin(s)
-    if plugin_mode in LEVEL2_GENERATIVE_PLUGINS:
+    if plugin_mode == "hunyuan3d":
+        # Primary Hunyuan3D-2mini with SF3D/TripoSR strictly as fallback
+        order = ["hunyuan3d", "sf3d"]
+    elif plugin_mode in LEVEL2_GENERATIVE_PLUGINS:
         order = [plugin_mode]
     elif plugin_mode == "trellis":
         res = _plugin_trellis(bgr_frame, obj_mask, target_dims_mm, out_obj_path)
@@ -369,5 +372,121 @@ def reconstruct_object_3d_with_plugins(
         res = fn(bgr_frame, obj_mask, target_dims_mm, out_obj_path)
         if res is not None:
             return res, f"level2_{name}"
+
+    return None, "failed"
+
+
+_HY3D_MV_PIPE = None
+_HY3D_MV_FAILED = False
+
+
+def _try_hunyuan3d_mv_gpu(
+    crops_rgba: List[np.ndarray],
+    target_dims_mm: List[float],
+    out_obj_path: str,
+) -> Optional[str]:
+    """
+    SOTA Multi-View Native 3D Generator: Tencent `Hunyuan3D-2mv` (`tencent/Hunyuan3D-2mv`).
+    Feeds up to 4 real harvested views (`front`, `back`, `left`, `right`) directly into
+    the multi-view DiT shape generator to eliminate back-face hallucination.
+    """
+    global _HY3D_MV_PIPE, _HY3D_MV_FAILED
+    if _HY3D_MV_FAILED or len(crops_rgba) < 2:
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        from PIL import Image
+        from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+
+        if _HY3D_MV_PIPE is None:
+            print("  [3D-PLUGIN:hunyuan3d-2mv] Loading native Multi-View Hunyuan3D-2mv on CUDA GPU...", flush=True)
+            _HY3D_MV_PIPE = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                "tencent/Hunyuan3D-2mv",
+                subfolder="hunyuan3d-dit-v2-mv-turbo",
+                variant="fp16",
+            )
+
+        view_keys = ["front", "back", "left", "right"]
+        mv_images = {}
+        for k, crop in zip(view_keys, crops_rgba[:4]):
+            if crop is None:
+                continue
+            rgb = crop[:, :, :3].astype(np.float32)
+            if crop.shape[2] == 4:
+                alpha = crop[:, :, 3:4].astype(np.float32) / 255.0
+                rgb = rgb * alpha + 255.0 * (1.0 - alpha)
+            mv_images[k] = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
+
+        if len(mv_images) < 2:
+            return None
+
+        print(f"  [3D-PLUGIN:hunyuan3d-2mv] Running native {len(mv_images)}-view 3D generation...", flush=True)
+        mesh_out = _HY3D_MV_PIPE(image=mv_images, num_inference_steps=15, octree_resolution=192)[0]
+        bgr0 = cv2.cvtColor(crops_rgba[0][:, :, :3], cv2.COLOR_RGB2BGR)
+        m0 = (crops_rgba[0][:, :, 3] > 127).astype(np.uint8) * 255 if crops_rgba[0].shape[2] == 4 else np.full(bgr0.shape[:2], 255, dtype=np.uint8)
+        res = _rescale_and_export_3d_mesh(mesh_out, bgr0, m0, target_dims_mm, out_obj_path)
+        _free_gpu_memory()
+        return res
+    except Exception as e:
+        print(f"  [!] Hunyuan3D-2mv unavailable ({e}), falling back to single-view Hunyuan3D-2mini/SF3D.", flush=True)
+        _HY3D_MV_FAILED = True
+        return None
+
+
+def reconstruct_object_3d_multiview(
+    crops_rgba: List[np.ndarray],
+    target_dims_mm: List[float],
+    out_obj_path: str,
+    object_name: str = "",
+    plugin_mode: str = "hunyuan3d",
+    allow_silhouette_fallback: bool = True,
+) -> Tuple[Optional[str], str]:
+    """
+    Full cascading multi-view 3D reconstruction entry point:
+      1. Native Multi-View `Hunyuan3D-2mv` (when `>= 2` views and `plugin_mode` in `hunyuan3d`/`auto`)
+      2. Level-2 Single-View 360-deg plugins (`Hunyuan3D-2mini` -> `SF3D/TripoSR`)
+      3. Tier-2 Sculpted Silhouette 3D relief mesh (guaranteed non-empty fallback)
+    """
+    valid = [c for c in (crops_rgba or []) if c is not None and getattr(c, "ndim", 0) == 3]
+    if not valid:
+        return None, "failed"
+
+    if len(valid) >= 2 and plugin_mode in ("hunyuan3d", "auto"):
+        mv_res = _try_hunyuan3d_mv_gpu(valid, target_dims_mm, out_obj_path)
+        if mv_res is not None:
+            return mv_res, "level2_hunyuan3d_2mv"
+
+    best = valid[0]
+    bgr = cv2.cvtColor(best[:, :, :3], cv2.COLOR_RGB2BGR)
+    mask = (best[:, :, 3] > 127).astype(np.uint8) * 255 if best.shape[2] == 4 else np.full(bgr.shape[:2], 255, dtype=np.uint8)
+    built, backend = reconstruct_object_3d_with_plugins(
+        bgr_frame=bgr,
+        obj_mask=mask,
+        target_dims_mm=target_dims_mm,
+        out_obj_path=out_obj_path,
+        object_name=object_name,
+        plugin_mode=plugin_mode,
+    )
+    if built is not None:
+        return built, backend
+
+    if allow_silhouette_fallback:
+        try:
+            from opsis.object_mesh_3d_gen import build_sculpted_textured_obj
+
+            sil_path = build_sculpted_textured_obj(
+                bgr_frame=bgr,
+                obj_mask=mask,
+                target_dims_mm=target_dims_mm,
+                out_obj_path=out_obj_path,
+                object_name=object_name,
+                use_generative_3d=False,
+            )
+            if sil_path and os.path.isfile(sil_path):
+                return sil_path, "tier2_sculpted_silhouette"
+        except Exception as e:
+            print(f"  [!] Tier-2 silhouette fallback failed ({e})", flush=True)
 
     return None, "failed"
