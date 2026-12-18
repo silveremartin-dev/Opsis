@@ -38,15 +38,22 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.dynamics.scene_object_registry import (
+from opsis.hoi_contact_refiner import refine_hoi_contact_poses
+from opsis.metric_scale_graph import ScaleNodeInput, solve_scene_relative_scales
+from opsis.multiview_geometry import (
+    estimate_multiview_orbit_geometry,
+    order_crops_for_six_face_baking,
+)
+from opsis.scene_object_registry import (
     DynamicSceneObjectRegistry,
     _semantic_object_family,
     infer_role_and_function,
 )
-from src.dynamics.visual_object_identifier import VisualObjectIdentifier
-from src.dynamics.web_physical_grounding import PhysicalSpecResolver
+from opsis.visual_object_identifier import VisualObjectIdentifier
+from opsis.visual_reid import reidentify_objects_multimodal
+from opsis.web_physical_grounding import PhysicalSpecResolver
 from src.ingestion.automated_slicer import AutomatedVideoSlicer, download_and_auto_slice_youtube
-from src.pose_extraction.object_solver import (
+from opsis.object_solver import (
     arbitrate_metric_object_dims,
     bake_multiview_texture_onto_obj,
     discover_scene_object_tracks,
@@ -58,39 +65,14 @@ PROCESSED_DIR = os.path.join(REPO_ROOT, "data", "processed")
 MODELS_DIR = os.path.join(REPO_ROOT, "data", "models")
 
 
-def reidentify_objects_across_cuts(shot_tracks: List[Dict]) -> List[Dict]:
+def reidentify_objects_across_cuts(shot_tracks: List[Dict], use_gpu: bool = False) -> List[Dict]:
     """
     Merges object tracks discovered across multiple 0-cut shots of the same parent
-    video into unified cross-cut physical object records (preserving every shot
-    interval and aggregating multi-angle views).
+    video using fused DINOv2 (GPU) / HSV+Lab+Shape visual embeddings, semantic
+    family matching, and metric scale compatibility.
     """
-    merged: Dict[str, Dict] = {}
-    for entry in shot_tracks:
-        shot_id = entry["shot_id"]
-        for tr in entry["tracks"]:
-            fam = _semantic_object_family(tr.label)
-            if fam not in merged:
-                merged[fam] = {
-                    "global_object_id": f"opsis_obj_{len(merged)}",
-                    "family": fam,
-                    "label": tr.label,
-                    "shots": [],
-                    "total_harvested_views": 0,
-                    "is_manipulated": tr.is_manipulated,
-                }
-            rec = merged[fam]
-            rec["shots"].append({
-                "shot_id": shot_id,
-                "track_id": tr.track_id,
-                "frame_appear": tr.frame_appear,
-                "frame_disappear": tr.frame_disappear,
-                "t_appear_sec": tr.t_appear_sec,
-                "t_disappear_sec": tr.t_disappear_sec,
-                "harvested_views": len(tr.harvested_views),
-            })
-            rec["total_harvested_views"] += len(tr.harvested_views)
-            rec["is_manipulated"] = rec["is_manipulated"] or tr.is_manipulated
-    return list(merged.values())
+    records, _ = reidentify_objects_multimodal(shot_tracks, use_gpu=use_gpu)
+    return records
 
 
 def extract_objects_from_shot(
@@ -143,7 +125,17 @@ def extract_objects_from_shot(
         flush=True,
     )
 
-    # Stage 2: VLM Identification (Gemini Vision) + Web Physical Grounding
+    # Stage 2: Multi-View Camera-Motion / Object-Rotation Inversion (VGGT -> MASt3R -> OpenCV SfM)
+    track_mv_geom: Dict[str, Dict] = {}
+    primary_mv_geom_obj = None
+    for idx_t, tr in enumerate(tracks):
+        t_crops = [v.crop_rgba for v in (tr.harvested_views or []) if v.crop_rgba is not None]
+        mv_res = estimate_multiview_orbit_geometry(t_crops, use_gpu=use_gpu, focal_px=fx)
+        track_mv_geom[tr.track_id] = mv_res.to_dict()
+        if idx_t == 0:
+            primary_mv_geom_obj = mv_res
+
+    # Stage 3: VLM Identification (Gemini Vision) + Web Physical Grounding + Relative Metric Scale Graph
     identifier = VisualObjectIdentifier()
     resolver = PhysicalSpecResolver(allow_web_lookup=True)
     vis_res = identifier.identify_and_ground(video_path=mp4_path, hint_label=clip_id, allow_web_lookup=True)
@@ -155,11 +147,11 @@ def extract_objects_from_shot(
 
     dims = list(spec.dims_mm)
     mass_g = float(vlm_mass) if (vlm_mass and ("vlm_dims" in spec.source or spec.source == "volumetric_density_estimate")) else float(spec.mass_g)
+    primary_scale_source = spec.source
 
     # Hand-Ruler / visual scale sanity check when hands are present
     primary_tr = tracks[0] if tracks else None
     if has_hands and primary_tr is not None:
-        # Use reference depth when hand trajectory isn't pre-computed
         pseudo_hand = [[[0.0, 0.0, z_ref_mm * 0.68] for _ in range(21)] for _ in range(n_frames)]
         dims, scale_info = arbitrate_metric_object_dims(
             track=primary_tr,
@@ -168,9 +160,33 @@ def extract_objects_from_shot(
             fx=fx, fy=fy, img_w=w, img_h=h,
             vlm_or_catalog_dims_mm=dims,
         )
-        print(f"  [SCALE] {clip_id}: {dims} mm ({scale_info.get('source')})", flush=True)
+        primary_scale_source = str(scale_info.get("source", primary_scale_source))
+        print(f"  [SCALE] {clip_id}: {dims} mm ({primary_scale_source})", flush=True)
 
-    # Stage 3: 3D Mesh Reconstruction (Hunyuan3D-2mini, SF3D fallback) + 6-face Multi-View Bake
+    # Jointly solve relative metric scales across ALL co-visible tracks in the scene
+    scale_nodes: List[ScaleNodeInput] = []
+    for idx_t, tr in enumerate(tracks):
+        bboxes_by_frame = {obs.frame_idx: obs.bbox_norm for obs in (tr.observations or [])}
+        mv_ar = (track_mv_geom.get(tr.track_id) or {}).get("estimated_aspect_ratios")
+        scale_nodes.append(ScaleNodeInput(
+            object_id=tr.track_id,
+            prior_dims_mm=dims if idx_t == 0 else list(tr.dims_mm),
+            prior_source=primary_scale_source if idx_t == 0 else "default",
+            prior_confidence=0.95 if idx_t == 0 else 0.25,
+            frame_bboxes_norm=bboxes_by_frame,
+            median_depth_mm=z_ref_mm * 0.68 if idx_t == 0 else None,
+            multiview_aspect_ratios=mv_ar,
+        ))
+    solved_scales, scale_graph_audit = solve_scene_relative_scales(
+        scale_nodes, img_w=w, img_h=h, fx=fx, z_ref_mm=z_ref_mm * 0.68
+    )
+    for tr in tracks:
+        if tr.track_id in solved_scales:
+            tr.dims_mm = solved_scales[tr.track_id]
+    if primary_tr is not None and primary_tr.track_id in solved_scales:
+        dims = solved_scales[primary_tr.track_id]
+
+    # Stage 4: 3D Mesh Reconstruction (Hunyuan3D-2mini, SF3D fallback) + Pose-Aware 6-Face Multi-View Bake
     obj_url_out = ""
     mesh_solver_used = "None (CPU discovery)"
     if use_gpu and primary_tr and primary_tr.harvested_views:
@@ -194,13 +210,19 @@ def extract_objects_from_shot(
             if built_obj and os.path.isfile(out_obj):
                 crops = [v.crop_rgba for v in primary_tr.harvested_views if v.crop_rgba is not None]
                 if crops:
-                    bake_multiview_texture_onto_obj(out_obj, crops, dims, out_obj_path=out_obj)
-                    mesh_solver_used = f"{mesh_solver_used} + Multi-View Bake ({len(crops)} views)"
+                    ordered_crops = (
+                        order_crops_for_six_face_baking(crops, primary_mv_geom_obj)
+                        if primary_mv_geom_obj is not None else crops
+                    )
+                    valid_ordered = [c for c in ordered_crops if c is not None] or crops
+                    bake_multiview_texture_onto_obj(out_obj, valid_ordered, dims, out_obj_path=out_obj)
+                    mv_tag = primary_mv_geom_obj.backend if primary_mv_geom_obj else "multiview"
+                    mesh_solver_used = f"{mesh_solver_used} + {mv_tag} 6-Face Bake ({len(crops)} views)"
                 obj_url_out = f"/data/models/{clip_id}_workpiece.obj"
         except Exception as e:
             print(f"  [!] 3D reconstruction failed for {clip_id}: {e}", flush=True)
 
-    # Stage 4: Multi-Object Registry (Florence-2 full-clip scan + Gemini Vision + semantic deduplication)
+    # Stage 5: Multi-Object Registry (Florence-2 full-clip scan + Gemini Vision + semantic deduplication)
     registry_records = DynamicSceneObjectRegistry(allow_web_lookup=True).build_registry(
         video_path=mp4_path,
         fps=fps,
@@ -255,6 +277,14 @@ def extract_objects_from_shot(
         "camera_three": {"position": [0.0, 0.0, round(z_ref_mm, 1)], "target": [0.0, 0.0, 0.0], "fov_y_deg": 42.0},
         "visual_object_id": vm if vm else None,
         "physical_spec": spec.to_dict(),
+        "multiview_geometry": track_mv_geom,
+        "scale_graph_audit": scale_graph_audit,
+        "sota_bricks_used": {
+            "multiview_inversion": primary_mv_geom_obj.backend if primary_mv_geom_obj else "single_view",
+            "metric_scale_graph": "log_linear_covisibility_wls",
+            "mesh_3d_solver": mesh_solver_used,
+            "hoi_contact_refiner": "easyhoi_hold_contact_sdf (available)" if has_hands else "disabled (no_hands)",
+        },
         "scene_objects": scene_objects_full,
         "obj_url": obj_url_out or None,
         "yield_audit": {"status": "CERTIFIED", "filter_score": 1.0},
@@ -315,11 +345,12 @@ def process_video_shots(
         shot_tracks.append({"shot_id": res["clip_id"], "mp4_path": mp4, "tracks": res["tracks"]})
         results.append({k: v for k, v in res.items() if k != "tracks"})
 
-    global_objects = reidentify_objects_across_cuts(shot_tracks)
+    global_objects, reid_backend = reidentify_objects_multimodal(shot_tracks, use_gpu=use_gpu)
     manifest = {
         "engine": "Opsis Video-to-3D-Object",
         "has_hands": has_hands,
         "object_3d_plugin": object_3d_plugin,
+        "reid_backend": reid_backend,
         "num_shots": len(mp4_paths),
         "num_global_objects": len(global_objects),
         "elapsed_sec": round(time.time() - t0, 2),
