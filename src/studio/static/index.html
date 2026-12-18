@@ -183,8 +183,12 @@
           </div>
         </div>
         <div class="card">
-          <div class="card-title"><span>Live Discovery Tracks</span><span id="discoverModeBadge" style="font-size:9px; color:#34d399;">Hands: ON</span></div>
-          <div id="discoverTracksList" style="font-size:10px; font-family:monospace; color:#94a3b8;">Click "Scan Objects" to run full-clip multi-object discovery &amp; multi-angle crop harvesting.</div>
+          <div class="card-title"><span>Active Objects on Screen (Live)</span><span id="discoverModeBadge" style="font-size:9px; color:#34d399;">Hands: ON</span></div>
+          <div id="liveActiveObjectsList" style="display:flex; flex-direction:column; gap:5px; font-size:10px; font-family:monospace; color:#94a3b8;">Loading scene objects...</div>
+        </div>
+        <div class="card" id="discoverCard" style="display:none;">
+          <div class="card-title"><span>Fresh Scan Tracks</span></div>
+          <div id="discoverTracksList" style="font-size:10px; font-family:monospace; color:#94a3b8;"></div>
         </div>
       </div>
 
@@ -347,7 +351,24 @@
         camera.aspect = cont.clientWidth / cont.clientHeight;
         camera.updateProjectionMatrix();
         renderer.setSize(cont.clientWidth, cont.clientHeight);
-        renderer.render(scene, camera);
+        // Highlight currently active objects in real time in the Video & Objects panel
+      const liveEl = document.getElementById('liveActiveObjectsList');
+      if (liveEl) {
+        liveEl.querySelectorAll('[id^="live-obj-row-"]').forEach(row => {
+          const fa = parseInt(row.dataset.fa || '0', 10);
+          const fd = parseInt(row.dataset.fd || '999999', 10);
+          const active = (idx >= fa && idx <= fd);
+          row.style.borderColor = active ? '#10b981' : '#1e293b';
+          row.style.background = active ? '#062018' : '#070b14';
+          const badge = row.querySelector('.live-obj-state');
+          if (badge) {
+            badge.textContent = active ? 'ACTIVE ON SCREEN' : 'OFF-SCREEN';
+            badge.style.background = active ? '#059669' : '#1e293b';
+            badge.style.color = active ? '#ffffff' : '#64748b';
+          }
+        });
+      }
+      renderer.render(scene, camera);
       });
     }
 
@@ -360,6 +381,23 @@
       controls.target.set(cx, cy, cz);
       camera.position.set(cx, cy, cz + 380);
       controls.update();
+      // Highlight currently active objects in real time in the Video & Objects panel
+      const liveEl = document.getElementById('liveActiveObjectsList');
+      if (liveEl) {
+        liveEl.querySelectorAll('[id^="live-obj-row-"]').forEach(row => {
+          const fa = parseInt(row.dataset.fa || '0', 10);
+          const fd = parseInt(row.dataset.fd || '999999', 10);
+          const active = (idx >= fa && idx <= fd);
+          row.style.borderColor = active ? '#10b981' : '#1e293b';
+          row.style.background = active ? '#062018' : '#070b14';
+          const badge = row.querySelector('.live-obj-state');
+          if (badge) {
+            badge.textContent = active ? 'ACTIVE ON SCREEN' : 'OFF-SCREEN';
+            badge.style.background = active ? '#059669' : '#1e293b';
+            badge.style.color = active ? '#ffffff' : '#64748b';
+          }
+        });
+      }
       renderer.render(scene, camera);
     }
 
@@ -421,19 +459,59 @@
 
     function renderObjectCards(objs) {
       const el = document.getElementById('visualObjectsList');
+      const liveEl = document.getElementById('liveActiveObjectsList');
       el.innerHTML = ''; _inlineItems = [];
+      if (liveEl) liveEl.innerHTML = '';
+      const totalF = (currentTrajectory && currentTrajectory.frames && currentTrajectory.frames.length) ? currentTrajectory.frames.length - 1 : 0;
+
       (objs || []).forEach((o, i) => {
+        const fa = (o.frame_appear !== undefined && o.frame_appear !== null) ? o.frame_appear : 0;
+        const fd = (o.frame_disappear !== undefined && o.frame_disappear !== null) ? o.frame_disappear : totalF;
+        const solverLabel = o.mesh_solver || (o.obj_url ? 'Hunyuan3D-2mini + Multi-View Bake' : (o.provider || 'VLM / Registry'));
+        const dims = Array.isArray(o.dims_mm) ? `${o.dims_mm[0]} × ${o.dims_mm[1]} × ${o.dims_mm[2]} mm` : '—';
+
+        // 1. Live Active Object Row inside Tab 1 (Video & Objects) — highlights in real time as video plays
+        if (liveEl) {
+          const row = document.createElement('div');
+          row.id = `live-obj-row-${i}`;
+          row.dataset.fa = String(fa);
+          row.dataset.fd = String(fd);
+          row.style.cssText = 'background:#070b14; border:1px solid #1e293b; border-radius:5px; padding:6px 8px; cursor:pointer; transition:border-color 0.12s, background 0.12s;';
+          row.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+              <span style="color:#e2e8f0; font-weight:700;">${o.name || o.object_id}</span>
+              <span class="live-obj-state" style="font-size:8.5px; padding:1px 5px; border-radius:3px; background:#1e293b; color:#94a3b8;">OFF-SCREEN</span>
+            </div>
+            <div style="display:flex; justify-content:space-between; margin-top:3px; font-size:9px; color:#94a3b8;">
+              <span>Frames: <strong style="color:#38bdf8;">#${fa} → #${fd}</strong> (${o.t_appear_sec ?? 0}s–${o.t_disappear_sec ?? '?'}s)</span>
+              <span style="color:#a78bfa;">${solverLabel.split('+')[0].trim()}</span>
+            </div>
+          `;
+          row.title = `Click to jump to appearance frame #${fa}`;
+          row.onclick = () => {
+            const fps = (currentClip && currentClip.fps) ? currentClip.fps : 30;
+            const dur = (currentClip && currentClip.duration_sec) ? currentClip.duration_sec : 10;
+            playTime = Math.min(dur, fa / fps);
+            timeScrubber.value = playTime;
+            videoPlayer.currentTime = playTime;
+            document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+            updateFrame(playTime / Math.max(0.1, dur));
+          };
+          liveEl.appendChild(row);
+        }
+
+        // 2. Full Object Info Card inside Tab 3 (Object Infos)
         const box = document.createElement('div');
         box.style.cssText = 'background:#070b14; border:1px solid #1e293b; border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:4px; font-family:monospace; font-size:10px;';
-        const dims = Array.isArray(o.dims_mm) ? `${o.dims_mm[0]} × ${o.dims_mm[1]} × ${o.dims_mm[2]} mm` : '—';
         box.innerHTML = `
           <div style="display:flex; justify-content:space-between; border-bottom:1px solid #1e293b; padding-bottom:3px;">
             <span style="color:#22d3ee; font-weight:700;">${o.name || o.object_id}</span>
             <span style="background:#0891b2; color:#fff; padding:1px 5px; border-radius:3px; font-size:8.5px;">${(o.role || 'object').toUpperCase()}</span>
           </div>
-          <div class="meta-row"><span>Lifecycle:</span><span class="meta-val">${o.t_appear_sec ?? 0}s → ${o.t_disappear_sec ?? '?'}s</span></div>
+          <div class="meta-row"><span>Frames:</span><span class="meta-val" style="color:#38bdf8;">#${fa} → #${fd} (${o.t_appear_sec ?? 0}s → ${o.t_disappear_sec ?? '?'}s)</span></div>
+          <div class="meta-row"><span>3D Solver:</span><span class="meta-val" style="color:#a78bfa;">${solverLabel}</span></div>
           <div class="meta-row"><span>Dims:</span><span class="meta-val" style="color:#fbbf24;">${dims}</span></div>
-          <div class="meta-row"><span>Weight:</span><span class="meta-val">${o.mass_g ? o.mass_g + ' g' : '—'}</span></div>
+          <div class="meta-row"><span>Weight:</span><span class="meta-val" style="color:#34d399;">${o.mass_g ? o.mass_g + ' g' : '—'}</span></div>
           ${o.obj_url ? `<div class="meta-row"><span>3D Mesh:</span><a href="${o.obj_url}" download style="color:#38bdf8;">${o.obj_url.split('/').pop()}</a></div>
           <div style="display:flex; justify-content:center; background:#0b1120; border:1px solid #1e293b; border-radius:5px; padding:4px; margin-top:3px;">
             <canvas class="inline-preview" data-url="${o.obj_url}" width="240" height="148" style="width:240px; height:148px; cursor:grab;"></canvas>
@@ -527,6 +605,23 @@
           ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.5;
           ctx.strokeRect(x1 * cv.width, y1 * cv.height, (x2 - x1) * cv.width, (y2 - y1) * cv.height);
         }
+      }
+      // Highlight currently active objects in real time in the Video & Objects panel
+      const liveEl = document.getElementById('liveActiveObjectsList');
+      if (liveEl) {
+        liveEl.querySelectorAll('[id^="live-obj-row-"]').forEach(row => {
+          const fa = parseInt(row.dataset.fa || '0', 10);
+          const fd = parseInt(row.dataset.fd || '999999', 10);
+          const active = (idx >= fa && idx <= fd);
+          row.style.borderColor = active ? '#10b981' : '#1e293b';
+          row.style.background = active ? '#062018' : '#070b14';
+          const badge = row.querySelector('.live-obj-state');
+          if (badge) {
+            badge.textContent = active ? 'ACTIVE ON SCREEN' : 'OFF-SCREEN';
+            badge.style.background = active ? '#059669' : '#1e293b';
+            badge.style.color = active ? '#ffffff' : '#64748b';
+          }
+        });
       }
       renderer.render(scene, camera);
     }
@@ -684,7 +779,9 @@
 
       document.getElementById('btnRunDiscover').onclick = async () => {
         if (!currentClip) return;
+        const card = document.getElementById('discoverCard');
         const out = document.getElementById('discoverTracksList');
+        if (card) card.style.display = 'flex';
         out.textContent = 'Scanning full clip for objects...';
         const res = await fetch('/api/opsis/discover', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -692,7 +789,7 @@
         });
         const data = await res.json();
         out.innerHTML = (data.tracks || []).map(t =>
-          `<div style="padding:3px 0; border-bottom:1px solid #1e293b;"><strong>${t.track_id}</strong> (${t.held_by}) · f=${t.frame_appear}..${t.frame_disappear} · ${t.harvested_views} angles</div>`
+          `<div style="padding:3px 0; border-bottom:1px solid #1e293b;"><strong>${t.track_id}</strong> (${t.held_by}) · f=#${t.frame_appear}→#${t.frame_disappear} · ${t.harvested_views} angles</div>`
         ).join('') || 'No foreground objects detected.';
       };
     });

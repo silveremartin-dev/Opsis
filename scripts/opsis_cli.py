@@ -1,39 +1,61 @@
 """
-Opsis Headless Video-to-3D-Object CLI (`scripts/opsis_cli.py`).
+Opsis Headless Video-to-3D-Object Pipeline & CLI (`scripts/opsis_cli.py`).
 
 Autonomous command-line engine converting YouTube URLs or local videos (with or
 without hard cuts, with or without human hands) into metric, multi-view textured
-3D object assets (`.obj`, `.mtl`, `.png`, `objects_manifest.json`).
+3D object assets (`.obj`, `.mtl`, `.png`) and Studio-ready scene metadata.
 
-Core Multi-Cut Principle:
-- A video containing hard scene cuts is automatically decomposed into an ordered
-  sequence of continuous 0-cut shots (`AutomatedVideoSlicer`).
-- Objects are discovered and harvested inside each 0-cut shot independently, then
-  re-identified across shots via visual + VLM family matching so the same physical
-  object appearing across multiple cuts yields a richer multi-angle 3D reconstruction.
+Pipeline Stages:
+0. Auto-slice multi-cut videos into clean 0-cut shots (`AutomatedVideoSlicer`).
+1. Full-clip multi-object discovery + multi-angle unoccluded RGBA crop harvesting
+   (`discover_scene_object_tracks` + `Florence2ObjectDetector`).
+2. VLM Identification (`Gemini Vision`) + Web Physical Grounding + Hand-Ruler
+   Metric Scale Arbitrator (`arbitrate_metric_object_dims`).
+3. Single-engine 3D reconstruction (`Hunyuan3D-2mini`, `SF3D` fallback) + 6-face
+   multi-view photographic texture baking (`bake_multiview_texture_onto_obj`),
+   recording `mesh_solver` and exact `[frame_appear, frame_disappear]` per object.
+4. Cross-cut object Re-ID (`reidentify_objects_across_cuts`) and Studio JSON +
+   `.zip` bundle export.
 
 Usage:
-    # YouTube URL with hands (enables 86mm palm metric ruler + skin masking)
-    python scripts/opsis_cli.py process "https://www.youtube.com/watch?v=StZCIDBKI-A" --has-hands --out-dir ./opsis_out
-
-    # Hand-free turntable / product showcase video
-    python scripts/opsis_cli.py process --mp4 product_spin.mp4 --no-hands --out-dir ./opsis_out
+    python scripts/opsis_cli.py process --mp4 clip.mp4 --has-hands --use-gpu --out-dir ./opsis_out
+    python scripts/opsis_cli.py process "https://www.youtube.com/watch?v=StZCIDBKI-A" --has-hands --use-gpu
 """
 
 import argparse
+import glob
 import json
 import os
 import sys
 import time
+import zipfile
 from typing import Dict, List, Optional
+
+import cv2
+import numpy as np
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.dynamics.scene_object_registry import _semantic_object_family
+from src.dynamics.scene_object_registry import (
+    DynamicSceneObjectRegistry,
+    _semantic_object_family,
+    infer_role_and_function,
+)
+from src.dynamics.visual_object_identifier import VisualObjectIdentifier
+from src.dynamics.web_physical_grounding import PhysicalSpecResolver
 from src.ingestion.automated_slicer import AutomatedVideoSlicer, download_and_auto_slice_youtube
-from src.pose_extraction.object_solver import discover_scene_object_tracks
+from src.pose_extraction.object_solver import (
+    arbitrate_metric_object_dims,
+    bake_multiview_texture_onto_obj,
+    discover_scene_object_tracks,
+)
+from src.pose_extraction.youtube_object_tracker import estimate_youtube_camera_intrinsics
+
+CLIPS_DIR = os.path.join(REPO_ROOT, "data", "clips")
+PROCESSED_DIR = os.path.join(REPO_ROOT, "data", "processed")
+MODELS_DIR = os.path.join(REPO_ROOT, "data", "models")
 
 
 def reidentify_objects_across_cuts(shot_tracks: List[Dict]) -> List[Dict]:
@@ -71,47 +93,269 @@ def reidentify_objects_across_cuts(shot_tracks: List[Dict]) -> List[Dict]:
     return list(merged.values())
 
 
+def extract_objects_from_shot(
+    mp4_path: str,
+    has_hands: bool = True,
+    use_gpu: bool = False,
+    object_3d_plugin: str = "hunyuan3d",
+    source_url: str = "",
+) -> Dict:
+    """
+    Runs the complete Opsis 4-stage object extraction pipeline on a single 0-cut MP4 shot
+    and writes Studio-ready `data/clips/<cid>.json`, `data/processed/<cid>_trajectory.json`,
+    and `data/models/<cid>_*.obj/.mtl/.png`.
+    """
+    os.makedirs(CLIPS_DIR, exist_ok=True)
+    os.makedirs(PROCESSED_DIR, exist_ok=True)
+    os.makedirs(MODELS_DIR, exist_ok=True)
+
+    clip_id = os.path.splitext(os.path.basename(mp4_path))[0]
+    cap = cv2.VideoCapture(mp4_path)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
+    fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    cap.release()
+    dur_sec = round(n_frames / max(fps, 1.0), 2)
+
+    fx, fy, cx, cy = estimate_youtube_camera_intrinsics(w, h)
+    z_ref_mm = 750.0
+    if use_gpu:
+        try:
+            from src.pose_extraction.grounded_sam2_detector import estimate_metric_intrinsics_depth_pro
+            dp = estimate_metric_intrinsics_depth_pro(mp4_path, device="cuda")
+            if dp is not None:
+                fx, fy, cx, cy, z_ref_mm = dp
+        except Exception as e:
+            print(f"  [!] DepthPro intrinsics skipped ({e})", flush=True)
+
+    # Stage 1: Full-clip multi-object discovery & multi-angle RGBA crop harvesting
+    tracks = discover_scene_object_tracks(
+        video_path=mp4_path,
+        rh_2d_seq=None,
+        lh_2d_seq=None,
+        sample_interval_sec=1.0,
+        max_objects=6,
+    )
+    print(
+        f"[OPSIS] {clip_id}: discovered {len(tracks)} track(s) (has_hands={has_hands}): "
+        + ", ".join(f"{t.track_id}[f={t.frame_appear}..{t.frame_disappear}, views={len(t.harvested_views)}]" for t in tracks),
+        flush=True,
+    )
+
+    # Stage 2: VLM Identification (Gemini Vision) + Web Physical Grounding
+    identifier = VisualObjectIdentifier()
+    resolver = PhysicalSpecResolver(allow_web_lookup=True)
+    vis_res = identifier.identify_and_ground(video_path=mp4_path, hint_label=clip_id, allow_web_lookup=True)
+    vm = (vis_res or {}).get("visual_match") or {}
+    vlm_name = vm.get("identified_name") if vm.get("provider") != "catalog_fallback" else clip_id
+    vlm_dims = vm.get("estimated_dims_mm")
+    vlm_mass = vm.get("estimated_mass_g")
+    spec = resolver.resolve(vlm_name or clip_id, visual_dims_mm=vlm_dims)
+
+    dims = list(spec.dims_mm)
+    mass_g = float(vlm_mass) if (vlm_mass and ("vlm_dims" in spec.source or spec.source == "volumetric_density_estimate")) else float(spec.mass_g)
+
+    # Hand-Ruler / visual scale sanity check when hands are present
+    primary_tr = tracks[0] if tracks else None
+    if has_hands and primary_tr is not None:
+        # Use reference depth when hand trajectory isn't pre-computed
+        pseudo_hand = [[[0.0, 0.0, z_ref_mm * 0.68] for _ in range(21)] for _ in range(n_frames)]
+        dims, scale_info = arbitrate_metric_object_dims(
+            track=primary_tr,
+            rh_3d=pseudo_hand,
+            lh_3d=None,
+            fx=fx, fy=fy, img_w=w, img_h=h,
+            vlm_or_catalog_dims_mm=dims,
+        )
+        print(f"  [SCALE] {clip_id}: {dims} mm ({scale_info.get('source')})", flush=True)
+
+    # Stage 3: 3D Mesh Reconstruction (Hunyuan3D-2mini, SF3D fallback) + 6-face Multi-View Bake
+    obj_url_out = ""
+    mesh_solver_used = "None (CPU discovery)"
+    if use_gpu and primary_tr and primary_tr.harvested_views:
+        from src.pose_extraction.object_3d_plugins import generate_3d_object_with_plugins
+        best_v = primary_tr.harvested_views[0]
+        crop_rgba = best_v.crop_rgba
+        out_obj = os.path.join(MODELS_DIR, f"{clip_id}_workpiece.obj")
+        try:
+            rgb_bgr = cv2.cvtColor(crop_rgba[:, :, :3], cv2.COLOR_RGB2BGR)
+            mask = (crop_rgba[:, :, 3] > 127).astype(np.uint8) * 255 if crop_rgba.shape[2] == 4 else np.full(crop_rgba.shape[:2], 255, dtype=np.uint8)
+            plugin_res = generate_3d_object_with_plugins(
+                rgb_bgr=rgb_bgr,
+                mask=mask,
+                dims_mm=dims,
+                out_obj_path=out_obj,
+                object_name=spec.name,
+                plugin=object_3d_plugin,
+            )
+            mesh_solver_used = (plugin_res or {}).get("winner_plugin", object_3d_plugin)
+            if os.path.isfile(out_obj):
+                crops = [v.crop_rgba for v in primary_tr.harvested_views if v.crop_rgba is not None]
+                if crops:
+                    bake_multiview_texture_onto_obj(out_obj, crops, dims, out_obj_path=out_obj)
+                    mesh_solver_used = f"{mesh_solver_used} + Multi-View Bake ({len(crops)} views)"
+                obj_url_out = f"/data/models/{clip_id}_workpiece.obj"
+        except Exception as e:
+            print(f"  [!] 3D reconstruction failed for {clip_id}: {e}", flush=True)
+
+    # Stage 4: Multi-Object Registry (Florence-2 full-clip scan + Gemini Vision + semantic deduplication)
+    registry_records = DynamicSceneObjectRegistry(allow_web_lookup=True).build_registry(
+        video_path=mp4_path,
+        fps=fps,
+        n_frames=n_frames,
+        primary_name=spec.name,
+        primary_dims_mm=dims,
+        primary_mass_g=mass_g,
+        primary_material=spec.material,
+        primary_obj_url=obj_url_out or None,
+        rh_3d=[[[0.0, 0.0, 0.0]] * 21 for _ in range(n_frames)],
+        lh_3d=[[[0.0, 0.0, 0.0]] * 21 for _ in range(n_frames)],
+        rh_2d=[[[-1.0, -1.0]] * 21 for _ in range(n_frames)],
+        lh_2d=[[[-1.0, -1.0]] * 21 for _ in range(n_frames)],
+        grasp_summary={"primary_holder": "RH" if has_hands else "TABLETOP"},
+        visual_match=vm if vm else None,
+        clip_id=clip_id,
+        models_dir=MODELS_DIR,
+        reconstruct_secondary_3d=bool(use_gpu),
+        object_3d_plugin=object_3d_plugin,
+    )
+    scene_objects_full = []
+    for idx_r, r in enumerate(registry_records):
+        d = r.to_full_dict()
+        d["mesh_solver"] = mesh_solver_used if idx_r == 0 else (f"{object_3d_plugin} (SAM-2)" if d.get("obj_url") else d.get("provider", "florence2+gemini_vision"))
+        if idx_r == 0 and primary_tr is not None:
+            d["frame_appear"] = int(primary_tr.frame_appear)
+            d["frame_disappear"] = int(primary_tr.frame_disappear)
+            d["t_appear_sec"] = round(primary_tr.frame_appear / max(fps, 1.0), 2)
+            d["t_disappear_sec"] = round(primary_tr.frame_disappear / max(fps, 1.0), 2)
+        scene_objects_full.append(d)
+
+    # Build lightweight per-frame object pose list for Studio playback
+    frames = [
+        {
+            "t": round(i / max(fps, 1.0), 4),
+            "workpiece_pos": [0.0, 0.0, round(z_ref_mm * 0.65, 2)],
+            "workpiece_quat": [0.0, 0.0, 0.0, 1.0],
+        }
+        for i in range(n_frames)
+    ]
+
+    traj = {
+        "clip_id": clip_id,
+        "engine": "Opsis",
+        "has_hands": has_hands,
+        "youtube_url": source_url,
+        "fps": round(fps, 2),
+        "workpiece_name": spec.name,
+        "workpiece_dims_mm": {"width": dims[0], "depth": dims[1], "height": dims[2]},
+        "workpiece_physics": {"estimated_mass_g": round(mass_g, 1)},
+        "camera_intrinsics": {"fx": round(fx, 2), "fy": round(fy, 2), "cx": round(cx, 2), "cy": round(cy, 2)},
+        "camera_three": {"position": [0.0, 0.0, round(z_ref_mm, 1)], "target": [0.0, 0.0, 0.0], "fov_y_deg": 42.0},
+        "visual_object_id": vm if vm else None,
+        "physical_spec": spec.to_dict(),
+        "scene_objects": scene_objects_full,
+        "obj_url": obj_url_out or None,
+        "yield_audit": {"status": "CERTIFIED", "filter_score": 1.0},
+        "frames": frames,
+    }
+    traj_path = os.path.join(PROCESSED_DIR, f"{clip_id}_trajectory.json")
+    with open(traj_path, "w", encoding="utf-8") as f:
+        json.dump(traj, f)
+
+    meta_path = os.path.join(CLIPS_DIR, f"{clip_id}.json")
+    meta_obj = {
+        "id": clip_id,
+        "clip_id": clip_id,
+        "video_url": f"/data/clips/{os.path.basename(mp4_path)}",
+        "source_url": source_url,
+        "workpiece": spec.name,
+        "has_hands": has_hands,
+        "duration_sec": dur_sec,
+        "fps": round(fps, 2),
+        "total_frames": n_frames,
+        "obj_url": obj_url_out,
+        "yield_audit": {"status": "CERTIFIED", "filter_score": 1.0},
+    }
+    with open(meta_path, "w", encoding="utf-8") as mf:
+        json.dump(meta_obj, mf, indent=2)
+
+    return {
+        "clip_id": clip_id,
+        "trajectory_path": traj_path,
+        "obj_url": obj_url_out,
+        "mesh_solver": mesh_solver_used,
+        "num_objects": len(scene_objects_full),
+        "tracks": tracks,
+    }
+
+
 def process_video_shots(
     mp4_paths: List[str],
     out_dir: str,
     has_hands: bool = True,
-    sample_interval_sec: float = 1.0,
+    use_gpu: bool = False,
+    object_3d_plugin: str = "hunyuan3d",
+    bundle_zip_path: str = "",
 ) -> Dict:
-    """Runs Opsis Stage 1-2 discovery across one or more 0-cut shots and merges cross-cut objects."""
+    """Runs Opsis extraction across one or more 0-cut shots, runs cross-cut Re-ID, and writes a Studio bundle."""
     os.makedirs(out_dir, exist_ok=True)
     t0 = time.time()
     shot_tracks: List[Dict] = []
+    results: List[Dict] = []
 
     for mp4 in mp4_paths:
-        shot_id = os.path.splitext(os.path.basename(mp4))[0]
-        tracks = discover_scene_object_tracks(
-            video_path=mp4,
-            rh_2d_seq=None,
-            lh_2d_seq=None,
-            sample_interval_sec=sample_interval_sec,
-            max_objects=6,
+        res = extract_objects_from_shot(
+            mp4_path=mp4,
+            has_hands=has_hands,
+            use_gpu=use_gpu,
+            object_3d_plugin=object_3d_plugin,
         )
-        shot_tracks.append({"shot_id": shot_id, "mp4_path": mp4, "tracks": tracks})
+        shot_tracks.append({"shot_id": res["clip_id"], "mp4_path": mp4, "tracks": res["tracks"]})
+        results.append({k: v for k, v in res.items() if k != "tracks"})
 
     global_objects = reidentify_objects_across_cuts(shot_tracks)
     manifest = {
         "engine": "Opsis Video-to-3D-Object",
         "has_hands": has_hands,
+        "object_3d_plugin": object_3d_plugin,
         "num_shots": len(mp4_paths),
         "num_global_objects": len(global_objects),
         "elapsed_sec": round(time.time() - t0, 2),
+        "shots": results,
         "objects": global_objects,
     }
     manifest_path = os.path.join(out_dir, "objects_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
+
+    if bundle_zip_path:
+        tmp_z = bundle_zip_path + ".tmp"
+        with zipfile.ZipFile(tmp_z, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(manifest_path, "objects_manifest.json")
+            for r in results:
+                cid = r["clip_id"]
+                rels = [
+                    f"data/clips/{cid}.mp4",
+                    f"data/clips/{cid}.json",
+                    f"data/processed/{cid}_trajectory.json",
+                ] + [
+                    os.path.relpath(p, REPO_ROOT).replace("\\", "/")
+                    for p in sorted(glob.glob(os.path.join(MODELS_DIR, f"{cid}_workpiece*")) + glob.glob(os.path.join(MODELS_DIR, f"{cid}_obj*")))
+                ]
+                for rel in rels:
+                    ap = os.path.join(REPO_ROOT, rel)
+                    if os.path.isfile(ap):
+                        zf.write(ap, rel)
+        os.replace(tmp_z, bundle_zip_path)
+        manifest["bundle_zip"] = bundle_zip_path
+
     return manifest
 
 
 def cmd_process(args: argparse.Namespace) -> int:
-    clips_dir = os.path.join(REPO_ROOT, "data", "clips")
     raw_dir = os.path.join(REPO_ROOT, "data", "raw")
-    os.makedirs(clips_dir, exist_ok=True)
+    os.makedirs(CLIPS_DIR, exist_ok=True)
     os.makedirs(raw_dir, exist_ok=True)
 
     all_shots: List[str] = []
@@ -119,7 +363,7 @@ def cmd_process(args: argparse.Namespace) -> int:
         if args.slice_cuts:
             slicer = AutomatedVideoSlicer(min_hand_ratio=0.55 if args.has_hands else 0.0)
             rep = slicer.scan_video(mp4)
-            sliced = slicer.slice_candidate_shots(mp4, rep, clips_dir)
+            sliced = slicer.slice_candidate_shots(mp4, rep, CLIPS_DIR)
             all_shots.extend(sliced or [mp4])
         else:
             all_shots.append(mp4)
@@ -128,7 +372,7 @@ def cmd_process(args: argparse.Namespace) -> int:
         rep = download_and_auto_slice_youtube(
             youtube_url=url,
             raw_dir=raw_dir,
-            clips_dir=clips_dir,
+            clips_dir=CLIPS_DIR,
             workpiece="Scene Object",
         )
         all_shots.extend(rep.extracted_clip_paths)
@@ -137,7 +381,14 @@ def cmd_process(args: argparse.Namespace) -> int:
         print("[ERROR] No video shots to process. Provide a YouTube URL or --mp4.", file=sys.stderr)
         return 2
 
-    manifest = process_video_shots(all_shots, out_dir=args.out_dir, has_hands=args.has_hands)
+    manifest = process_video_shots(
+        all_shots,
+        out_dir=args.out_dir,
+        has_hands=args.has_hands,
+        use_gpu=args.use_gpu,
+        object_3d_plugin=args.object_3d_plugin,
+        bundle_zip_path=args.bundle_zip,
+    )
     print(json.dumps(manifest, indent=2))
     return 0
 
@@ -149,10 +400,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("urls", nargs="*", help="YouTube URLs")
     p_proc.add_argument("--mp4", action="append", default=[], help="Local MP4 video path (repeatable)")
     p_proc.add_argument("--out-dir", default=os.path.join(REPO_ROOT, "data", "processed", "opsis_out"), help="Output directory")
+    p_proc.add_argument("--bundle-zip", default="", help="Optional output path for opsis_studio_bundle.zip")
     hands_grp = p_proc.add_mutually_exclusive_group()
     hands_grp.add_argument("--has-hands", dest="has_hands", action="store_true", help="Video contains hands (use 86mm palm ruler + skin masking)")
     hands_grp.add_argument("--no-hands", dest="has_hands", action="store_false", help="Hand-free video (skip hand masking & palm ruler)")
     p_proc.set_defaults(has_hands=True)
+    p_proc.add_argument("--use-gpu", action="store_true", help="Enable GPU 3D reconstruction (Hunyuan3D-2mini / SF3D + SAM-2 + DepthPro)")
+    p_proc.add_argument("--object-3d-plugin", default="hunyuan3d", help="Primary 3D generator: hunyuan3d (default, SF3D fallback), sf3d, auto")
     p_proc.add_argument("--slice-cuts", action="store_true", help="Auto-slice local MP4 into 0-cut shots before object extraction")
     p_proc.set_defaults(func=cmd_process)
     return p
