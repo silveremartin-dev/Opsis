@@ -56,6 +56,52 @@ app.mount("/data/models", StaticFiles(directory=DATA_MODELS_DIR), name="models")
 _TRAJ_META_CACHE: Dict[str, tuple] = {}
 
 
+def _deduplicate_scene_objects(raw_objs: List[Dict]) -> List[Dict]:
+    """
+    Merges duplicate detections of the same physical object family (e.g. multiple
+    Florence-2/Gemini guesses for the same box or knife) while preserving the
+    reconstructed 3D mesh (`obj_url`) and unioning appearance frame intervals.
+    """
+    from opsis.scene_object_registry import _semantic_object_family
+
+    merged: List[Dict] = []
+    by_family: Dict[str, Dict] = {}
+    for o in (raw_objs or []):
+        if not isinstance(o, dict):
+            continue
+        name = str(o.get("name") or o.get("object_id") or "").strip()
+        fam = _semantic_object_family(name)
+        has_mesh = bool(o.get("obj_url"))
+        if fam in by_family:
+            existing = by_family[fam]
+            # Prefer the entry that has a reconstructed 3D .obj mesh
+            if has_mesh and not existing.get("obj_url"):
+                existing["obj_url"] = o.get("obj_url")
+                existing["name"] = name or existing.get("name")
+                if o.get("mesh_solver"):
+                    existing["mesh_solver"] = o.get("mesh_solver")
+            # Union visibility frame & time ranges
+            fa_old, fd_old = existing.get("frame_appear"), existing.get("frame_disappear")
+            fa_new, fd_new = o.get("frame_appear"), o.get("frame_disappear")
+            if fa_new is not None:
+                existing["frame_appear"] = int(min(fa_old, fa_new)) if fa_old is not None else int(fa_new)
+            if fd_new is not None:
+                existing["frame_disappear"] = int(max(fd_old, fd_new)) if fd_old is not None else int(fd_new)
+            ta_old, td_old = existing.get("t_appear_sec"), existing.get("t_disappear_sec")
+            ta_new, td_new = o.get("t_appear_sec"), o.get("t_disappear_sec")
+            if ta_new is not None:
+                existing["t_appear_sec"] = round(float(min(ta_old, ta_new)) if ta_old is not None else float(ta_new), 2)
+            if td_new is not None:
+                existing["t_disappear_sec"] = round(float(max(td_old, td_new)) if td_old is not None else float(td_new), 2)
+            if o.get("trajectory_6dof") and not existing.get("trajectory_6dof"):
+                existing["trajectory_6dof"] = o.get("trajectory_6dof")
+            continue
+        rec = dict(o)
+        merged.append(rec)
+        by_family[fam] = rec
+    return merged
+
+
 def _get_traj_meta(traj_file: str) -> Optional[Dict]:
     try:
         st = os.stat(traj_file)
@@ -65,6 +111,7 @@ def _get_traj_meta(traj_file: str) -> Optional[Dict]:
             return cached[1]
         with open(traj_file, "r", encoding="utf-8") as f:
             t = json.load(f)
+        dedup_objs = _deduplicate_scene_objects(t.get("scene_objects") or [])
         summary = {
             "workpiece_name": t.get("workpiece_name"),
             "workpiece_dims_mm": t.get("workpiece_dims_mm"),
@@ -78,7 +125,7 @@ def _get_traj_meta(traj_file: str) -> Optional[Dict]:
             "has_hands": t.get("has_hands", True),
             "scene_objects": [
                 {k: v for k, v in o.items() if k != "trajectory_6dof"}
-                for o in (t.get("scene_objects") or [])
+                for o in dedup_objs
             ],
         }
         _TRAJ_META_CACHE[traj_file] = (sig, summary)
@@ -107,15 +154,17 @@ def load_clips(include_rejected: bool = False) -> List[Dict]:
         tdata = _get_traj_meta(traj_file) or {}
         in_val = meta.get("input_validation") or tdata.get("input_validation")
         out_val = meta.get("yield_audit") or tdata.get("yield_audit")
-        is_rejected = (
-            (isinstance(in_val, dict) and in_val.get("passed") is False)
-            or (isinstance(out_val, dict) and out_val.get("status") == "REJECTED")
+        wp_obj = f"{clip_id}_workpiece.obj"
+        obj_url = f"/data/models/{wp_obj}" if os.path.isfile(os.path.join(DATA_MODELS_DIR, wp_obj)) else meta.get("obj_url", "")
+        # Opsis is object-centric (supports hand-free and hand videos): do NOT quarantine
+        # clips solely because of Praxis hand-presence input gates when 3D objects exist.
+        is_rejected = bool(
+            isinstance(out_val, dict)
+            and out_val.get("status") == "REJECTED"
+            and not obj_url
         )
         if not include_rejected and is_rejected:
             continue
-
-        wp_obj = f"{clip_id}_workpiece.obj"
-        obj_url = f"/data/models/{wp_obj}" if os.path.isfile(os.path.join(DATA_MODELS_DIR, wp_obj)) else meta.get("obj_url", "")
         dur_sec = float(meta.get("duration_sec", 10.0))
         fps_val = float(meta.get("fps", 30.0))
         wp_name = tdata.get("workpiece_name") or meta.get("workpiece", clip_id)
@@ -208,26 +257,113 @@ async def api_clip_trajectory(clip_id: str):
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Trajectory not found")
     with open(path, "r", encoding="utf-8") as f:
-        return JSONResponse(content=json.load(f))
+        data = json.load(f)
+    if isinstance(data.get("scene_objects"), list):
+        data["scene_objects"] = _deduplicate_scene_objects(data["scene_objects"])
+    return JSONResponse(content=data)
+
+
+def _write_clip_folder_to_zip(zf: zipfile.ZipFile, clip_id: str) -> Dict:
+    """
+    Writes one shot's complete 3D assets and metadata into its own `<clip_id>/`
+    subfolder inside `zf`:
+      - `<clip_id>/models/*.obj/.mtl/.png`
+      - `<clip_id>/scene_metadata.json` (camera optics, scene info, deduplicated objects)
+      - `<clip_id>/<clip_id>_trajectory.json`
+    """
+    folder = clip_id
+    model_files = []
+    for pat in (f"{clip_id}_workpiece*", f"{clip_id}_obj*"):
+        for fp in sorted(glob.glob(os.path.join(DATA_MODELS_DIR, pat))):
+            if os.path.isfile(fp):
+                bn = os.path.basename(fp)
+                if bn not in model_files:
+                    model_files.append(bn)
+                    zf.write(fp, f"{folder}/models/{bn}")
+
+    meta_p = os.path.join(DATA_CLIPS_DIR, f"{clip_id}.json")
+    clip_meta = {}
+    if os.path.isfile(meta_p):
+        try:
+            with open(meta_p, "r", encoding="utf-8") as f:
+                clip_meta = json.load(f)
+        except Exception:
+            clip_meta = {}
+
+    traj_p = os.path.join(DATA_PROCESSED_DIR, f"{clip_id}_trajectory.json")
+    traj_data = {}
+    if os.path.isfile(traj_p):
+        try:
+            with open(traj_p, "r", encoding="utf-8") as f:
+                traj_data = json.load(f)
+        except Exception:
+            traj_data = {}
+
+    dedup_objs = _deduplicate_scene_objects(traj_data.get("scene_objects") or [])
+    src_url = clip_meta.get("source_url") or traj_data.get("youtube_url") or ""
+    if not src_url and clip_id.startswith("yt_") and "_shot" in clip_id:
+        vid_id = clip_id[3:].split("_shot")[0]
+        if len(vid_id) >= 8:
+            src_url = f"https://www.youtube.com/watch?v={vid_id}"
+
+    scene_metadata = {
+        "clip_id": clip_id,
+        "parent_video": clip_meta.get("parent_video") or f"{clip_id}.mp4",
+        "youtube_url": src_url,
+        "duration_sec": clip_meta.get("duration_sec"),
+        "fps": clip_meta.get("fps") or traj_data.get("fps"),
+        "total_frames": clip_meta.get("total_frames"),
+        "has_hands": traj_data.get("has_hands", clip_meta.get("has_hands", True)),
+        "camera_intrinsics": traj_data.get("camera_intrinsics"),
+        "camera_three": traj_data.get("camera_three"),
+        "workpiece_name": traj_data.get("workpiece_name") or clip_meta.get("workpiece"),
+        "workpiece_dims_mm": traj_data.get("workpiece_dims_mm"),
+        "workpiece_physics": traj_data.get("workpiece_physics"),
+        "visual_object_id": traj_data.get("visual_object_id"),
+        "physical_spec": traj_data.get("physical_spec"),
+        "sota_bricks_used": traj_data.get("sota_bricks_used"),
+        "scale_graph_audit": traj_data.get("scale_graph_audit"),
+        "yield_audit": traj_data.get("yield_audit") or clip_meta.get("yield_audit"),
+        "models": [f"models/{m}" for m in model_files],
+        "scene_objects": [{k: v for k, v in o.items() if k != "trajectory_6dof"} for o in dedup_objs],
+    }
+    zf.writestr(f"{folder}/scene_metadata.json", json.dumps(scene_metadata, indent=2))
+    if traj_data:
+        traj_clean = dict(traj_data)
+        traj_clean["scene_objects"] = dedup_objs
+        zf.writestr(f"{folder}/{clip_id}_trajectory.json", json.dumps(traj_clean))
+    return {"clip_id": clip_id, "youtube_url": src_url, "num_objects": len(dedup_objs), "num_model_files": len(model_files)}
 
 
 @app.get("/api/clip/{clip_id}/export-zip")
 async def api_export_clip_zip(clip_id: str):
-    """Exports all reconstructed 3D object meshes (.obj/.mtl/.png) + metadata for a clip as a .zip."""
+    """Exports all reconstructed 3D object meshes (.obj/.mtl/.png) + scene/camera metadata inside `<clip_id>/`."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for pat in (f"{clip_id}_workpiece*", f"{clip_id}_obj*"):
-            for fp in sorted(glob.glob(os.path.join(DATA_MODELS_DIR, pat))):
-                if os.path.isfile(fp):
-                    zf.write(fp, os.path.join("models", os.path.basename(fp)))
-        traj_p = os.path.join(DATA_PROCESSED_DIR, f"{clip_id}_trajectory.json")
-        if os.path.isfile(traj_p):
-            zf.write(traj_p, f"{clip_id}_objects.json")
+        _write_clip_folder_to_zip(zf, clip_id)
     buf.seek(0)
     return StreamingResponse(
         buf,
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="opsis_{clip_id}_3d_objects.zip"'},
+    )
+
+
+@app.get("/api/export-all-zip")
+async def api_export_all_zip():
+    """Exports ALL scenes into one structured .zip with a dedicated `<clip_id>/` subfolder per video/shot."""
+    clips = load_clips(include_rejected=False)
+    buf = io.BytesIO()
+    manifest_entries = []
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for c in clips:
+            manifest_entries.append(_write_clip_folder_to_zip(zf, c["id"]))
+        zf.writestr("manifest.json", json.dumps({"engine": "Opsis", "num_scenes": len(manifest_entries), "scenes": manifest_entries}, indent=2))
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="opsis_all_scenes_3d_objects.zip"'},
     )
 
 

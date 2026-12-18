@@ -159,7 +159,7 @@
       <div class="tabs-header">
         <button id="tabLeftVideoBtn" class="tab-btn active">Video &amp; Objects</button>
         <button id="tabLeftSceneBtn" class="tab-btn">Scene Info</button>
-        <button id="tabLeftObjectsBtn" class="tab-btn">Object Infos</button>
+        <button id="tabLeftObjectsBtn" class="tab-btn">Objects Infos</button>
       </div>
 
       <!-- Tab 1: Video Player & 2D Object Overlay -->
@@ -179,16 +179,11 @@
             <button id="btnPrevFrame" class="btn">-1f</button>
             <button id="btnPlayPause" class="btn btn-primary">▶ Play</button>
             <button id="btnNextFrame" class="btn">+1f</button>
-            <button id="btnRunDiscover" class="btn btn-success" style="margin-left:auto;" title="Run Opsis Stage 1-2 multi-object discovery respecting the 'Video contains hands' setting">🔍 Scan Objects</button>
           </div>
         </div>
         <div class="card">
           <div class="card-title"><span>Active Objects on Screen (Live)</span><span id="discoverModeBadge" style="font-size:9px; color:#34d399;">Hands: ON</span></div>
           <div id="liveActiveObjectsList" style="display:flex; flex-direction:column; gap:5px; font-size:10px; font-family:monospace; color:#94a3b8;">Loading scene objects...</div>
-        </div>
-        <div class="card" id="discoverCard" style="display:none;">
-          <div class="card-title"><span>Fresh Scan Tracks</span></div>
-          <div id="discoverTracksList" style="font-size:10px; font-family:monospace; color:#94a3b8;"></div>
         </div>
       </div>
 
@@ -197,6 +192,7 @@
         <div class="card">
           <div class="card-title"><span>Scene &amp; Video Metadata</span></div>
           <div class="meta-row"><span>Source Video:</span><span id="lblParentVideo" class="meta-val">—</span></div>
+          <div class="meta-row" id="sceneYoutubeRow" style="display:none;"><span>YouTube Source:</span><a id="sceneYoutubeLink" href="#" target="_blank" rel="noopener" style="color:#f87171; font-weight:700; text-decoration:none;">▶ Open on YouTube ↗</a></div>
           <div class="meta-row"><span>Primary Object:</span><span id="lblWorkpiece" class="meta-val" style="color:#38bdf8;">—</span></div>
           <div class="meta-row"><span>Resolution / Aspect:</span><span id="lblResolution" class="meta-val">—</span></div>
           <div class="meta-row"><span>FPS / Duration:</span><span id="lblFpsDur" class="meta-val">—</span></div>
@@ -247,7 +243,6 @@
             <input type="checkbox" id="chkShowLabels" checked style="accent-color:#a78bfa;">
             <span>3D Labels</span>
           </label>
-          <span class="pill" style="cursor:default; color:#94a3b8;">Double-click canvas to reset camera</span>
         </div>
       </div>
     </section>
@@ -270,10 +265,13 @@
         <div class="card">
           <div class="card-title"><span>Export 3D Assets</span></div>
           <div style="font-size:10.5px; color:#94a3b8; line-height:1.4;">
-            Download all reconstructed 3D meshes (<code>.obj</code>, <code>.mtl</code>, multi-view <code>.png</code> texture atlas) and full object metadata for this clip.
+            Download structured <code>.zip</code> bundles organized in per-shot subfolders (<code>&lt;shot_id&gt;/models/*.obj/.mtl/.png</code> + <code>scene_metadata.json</code> with camera optics, scene info &amp; objects).
           </div>
           <a id="btnExportZip" href="#" class="btn btn-primary" style="justify-content:center; padding:8px;">
-            ⬇ Download 3D Objects Bundle (.zip)
+            ⬇ Download Scene 3D Objects Bundle (.zip)
+          </a>
+          <a id="btnExportAllZip" href="/api/export-all-zip" class="btn" style="justify-content:center; padding:7px; border-color:#0e7490; color:#7dd3fc;">
+            📦 Download All Scenes Bundle (.zip)
           </a>
         </div>
       </div>
@@ -351,26 +349,11 @@
         camera.aspect = cont.clientWidth / cont.clientHeight;
         camera.updateProjectionMatrix();
         renderer.setSize(cont.clientWidth, cont.clientHeight);
-        // Highlight currently active objects in real time in the Video & Objects panel
-      const liveEl = document.getElementById('liveActiveObjectsList');
-      if (liveEl) {
-        liveEl.querySelectorAll('[id^="live-obj-row-"]').forEach(row => {
-          const fa = parseInt(row.dataset.fa || '0', 10);
-          const fd = parseInt(row.dataset.fd || '999999', 10);
-          const active = (idx >= fa && idx <= fd);
-          row.style.borderColor = active ? '#10b981' : '#1e293b';
-          row.style.background = active ? '#062018' : '#070b14';
-          const badge = row.querySelector('.live-obj-state');
-          if (badge) {
-            badge.textContent = active ? 'ACTIVE ON SCREEN' : 'OFF-SCREEN';
-            badge.style.background = active ? '#059669' : '#1e293b';
-            badge.style.color = active ? '#ffffff' : '#64748b';
-          }
-        });
-      }
-      renderer.render(scene, camera);
+        renderer.render(scene, camera);
       });
     }
+
+    let selectedObjectIdx = -1;
 
     function resetCamera() {
       let cx = 0, cy = 0, cz = 490;
@@ -381,23 +364,6 @@
       controls.target.set(cx, cy, cz);
       camera.position.set(cx, cy, cz + 380);
       controls.update();
-      // Highlight currently active objects in real time in the Video & Objects panel
-      const liveEl = document.getElementById('liveActiveObjectsList');
-      if (liveEl) {
-        liveEl.querySelectorAll('[id^="live-obj-row-"]').forEach(row => {
-          const fa = parseInt(row.dataset.fa || '0', 10);
-          const fd = parseInt(row.dataset.fd || '999999', 10);
-          const active = (idx >= fa && idx <= fd);
-          row.style.borderColor = active ? '#10b981' : '#1e293b';
-          row.style.background = active ? '#062018' : '#070b14';
-          const badge = row.querySelector('.live-obj-state');
-          if (badge) {
-            badge.textContent = active ? 'ACTIVE ON SCREEN' : 'OFF-SCREEN';
-            badge.style.background = active ? '#059669' : '#1e293b';
-            badge.style.color = active ? '#ffffff' : '#64748b';
-          }
-        });
-      }
       renderer.render(scene, camera);
     }
 
@@ -487,14 +453,19 @@
               <span style="color:#a78bfa;">${solverLabel.split('+')[0].trim()}</span>
             </div>
           `;
-          row.title = `Click to jump to appearance frame #${fa}`;
+          row.dataset.objIdx = String(i);
+          row.title = `Click to select this object (jumps to frame #${fa} if off-screen)`;
           row.onclick = () => {
+            selectedObjectIdx = (selectedObjectIdx === i) ? -1 : i;
             const fps = (currentClip && currentClip.fps) ? currentClip.fps : 30;
             const dur = (currentClip && currentClip.duration_sec) ? currentClip.duration_sec : 10;
-            playTime = Math.min(dur, fa / fps);
-            timeScrubber.value = playTime;
-            videoPlayer.currentTime = playTime;
-            document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+            const curF = Math.round(playTime * fps);
+            if (selectedObjectIdx === i && (curF < fa || curF > fd)) {
+              playTime = Math.min(dur, fa / fps);
+              timeScrubber.value = playTime;
+              videoPlayer.currentTime = playTime;
+              document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+            }
             updateFrame(playTime / Math.max(0.1, dur));
           };
           liveEl.appendChild(row);
@@ -606,20 +577,28 @@
           ctx.strokeRect(x1 * cv.width, y1 * cv.height, (x2 - x1) * cv.width, (y2 - y1) * cv.height);
         }
       }
-      // Highlight currently active objects in real time in the Video & Objects panel
+      // Update active/selected state individually for each object row
       const liveEl = document.getElementById('liveActiveObjectsList');
       if (liveEl) {
         liveEl.querySelectorAll('[id^="live-obj-row-"]').forEach(row => {
           const fa = parseInt(row.dataset.fa || '0', 10);
           const fd = parseInt(row.dataset.fd || '999999', 10);
+          const rIdx = parseInt(row.dataset.objIdx || '-1', 10);
           const active = (idx >= fa && idx <= fd);
-          row.style.borderColor = active ? '#10b981' : '#1e293b';
-          row.style.background = active ? '#062018' : '#070b14';
+          const isSel = (selectedObjectIdx >= 0 && rIdx === selectedObjectIdx);
+          row.style.borderColor = isSel ? '#38bdf8' : (active ? '#14532d' : '#1e293b');
+          row.style.background = isSel ? '#0c233a' : '#070b14';
           const badge = row.querySelector('.live-obj-state');
           if (badge) {
-            badge.textContent = active ? 'ACTIVE ON SCREEN' : 'OFF-SCREEN';
-            badge.style.background = active ? '#059669' : '#1e293b';
-            badge.style.color = active ? '#ffffff' : '#64748b';
+            if (isSel) {
+              badge.textContent = active ? 'SELECTED · ON SCREEN' : 'SELECTED · OFF-SCREEN';
+              badge.style.background = '#0284c7';
+              badge.style.color = '#ffffff';
+            } else {
+              badge.textContent = active ? 'ON SCREEN' : 'OFF-SCREEN';
+              badge.style.background = active ? '#064e3b' : '#1e293b';
+              badge.style.color = active ? '#6ee7b7' : '#64748b';
+            }
           }
         });
       }
@@ -643,9 +622,18 @@
           document.getElementById('lblResolution').textContent = `${videoPlayer.videoWidth} × ${videoPlayer.videoHeight} (${ar}:1)`;
         }
       };
+      selectedObjectIdx = -1;
       document.getElementById('btnExportZip').href = `/api/clip/${cid}/export-zip`;
       const yt = document.getElementById('headerYoutubeLink');
-      if (c.source_url) { yt.href = c.source_url; yt.style.display = 'inline-flex'; } else { yt.style.display = 'none'; }
+      const sYtRow = document.getElementById('sceneYoutubeRow');
+      const sYtLink = document.getElementById('sceneYoutubeLink');
+      if (c.source_url) {
+        yt.href = c.source_url; yt.style.display = 'inline-flex';
+        if (sYtRow && sYtLink) { sYtLink.href = c.source_url; sYtRow.style.display = 'flex'; }
+      } else {
+        yt.style.display = 'none';
+        if (sYtRow) sYtRow.style.display = 'none';
+      }
 
       const res = await fetch(`/api/clip/${cid}/trajectory?t=${Date.now()}`);
       currentTrajectory = res.ok ? await res.json() : null;
@@ -776,22 +764,6 @@
       document.getElementById('btnOpenHelpModal').onclick = () => { hm.style.display = 'flex'; };
       document.getElementById('btnCloseHelpModal').onclick = () => { hm.style.display = 'none'; };
       document.getElementById('btnCloseHelpFooter').onclick = () => { hm.style.display = 'none'; };
-
-      document.getElementById('btnRunDiscover').onclick = async () => {
-        if (!currentClip) return;
-        const card = document.getElementById('discoverCard');
-        const out = document.getElementById('discoverTracksList');
-        if (card) card.style.display = 'flex';
-        out.textContent = 'Scanning full clip for objects...';
-        const res = await fetch('/api/opsis/discover', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clip_id: currentClip.id, has_hands: chkHasHands.checked }),
-        });
-        const data = await res.json();
-        out.innerHTML = (data.tracks || []).map(t =>
-          `<div style="padding:3px 0; border-bottom:1px solid #1e293b;"><strong>${t.track_id}</strong> (${t.held_by}) · f=#${t.frame_appear}→#${t.frame_disappear} · ${t.harvested_views} angles</div>`
-        ).join('') || 'No foreground objects detected.';
-      };
     });
   </script>
 </body>
