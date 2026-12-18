@@ -93,7 +93,7 @@
     }
     video { width: 100%; height: 100%; object-fit: contain; display: block; }
     #videoOverlayCanvas {
-      position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+      position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: auto; cursor: pointer;
     }
     .canvas-tools {
       position: absolute; top: 10px; left: 10px; z-index: 20;
@@ -179,6 +179,10 @@
             <button id="btnPrevFrame" class="btn">-1f</button>
             <button id="btnPlayPause" class="btn btn-primary">▶ Play</button>
             <button id="btnNextFrame" class="btn">+1f</button>
+            <label class="pill" style="margin-left:auto; border-color:#38bdf8; color:#7dd3fc;" title="Toggle synchronized 2D object bounding-box overlay on the video">
+              <input type="checkbox" id="chkShowVideoBoxes" checked style="accent-color:#38bdf8;">
+              <span>2D Boxes</span>
+            </label>
           </div>
         </div>
         <div class="card">
@@ -583,6 +587,102 @@
       });
     }
 
+    let _lastDrawnVideoBoxes = [];
+
+    function _projectPosDimsToNorm2D(pos, dims, intr) {
+      if (!pos || pos.length < 3 || Math.abs(pos[2]) < 1e-2) return null;
+      const w = (videoPlayer && videoPlayer.videoWidth) || (intr && intr.cx ? intr.cx * 2 : 1280);
+      const h = (videoPlayer && videoPlayer.videoHeight) || (intr && intr.cy ? intr.cy * 2 : 720);
+      const fx = (intr && intr.fx) || (w * 0.9);
+      const fy = (intr && intr.fy) || fx;
+      const cx = (intr && intr.cx) || (w * 0.5);
+      const cy = (intr && intr.cy) || (h * 0.5);
+      const z = Math.abs(pos[2]);
+      const bwMm = Array.isArray(dims) ? Math.max(dims[0] || 60, dims[1] || 60) : (dims && dims.width ? Math.max(dims.width, dims.depth || 40) : 70);
+      const bhMm = Array.isArray(dims) ? (dims[2] || dims[1] || 60) : (dims && dims.height ? dims.height : 70);
+      const u = cx + (pos[0] * fx) / z;
+      const v = cy - (pos[1] * fy) / z;
+      const halfW = Math.max(24, (bwMm * 0.55 * fx) / z);
+      const halfH = Math.max(24, (bhMm * 0.55 * fy) / z);
+      const x1 = Math.max(0.01, Math.min(0.98, (u - halfW) / w));
+      const y1 = Math.max(0.01, Math.min(0.98, (v - halfH) / h));
+      const x2 = Math.max(x1 + 0.02, Math.min(0.99, (u + halfW) / w));
+      const y2 = Math.max(y1 + 0.02, Math.min(0.99, (v + halfH) / h));
+      return [x1, y1, x2, y2];
+    }
+
+    function _drawVideo2DOverlay(idx, f, hasSel) {
+      const cv = document.getElementById('videoOverlayCanvas');
+      _lastDrawnVideoBoxes = [];
+      if (!cv || !videoPlayer.clientWidth) return;
+      cv.width = videoPlayer.clientWidth; cv.height = videoPlayer.clientHeight;
+      const ctx = cv.getContext('2d');
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      const chk = document.getElementById('chkShowVideoBoxes');
+      if (chk && !chk.checked) return;
+
+      const intr = (currentTrajectory && currentTrajectory.camera_intrinsics) || (currentClip && currentClip.camera_intrinsics) || {};
+      const scObjs = (currentTrajectory && currentTrajectory.scene_objects) || [];
+      const fallbackPalette = ['#38bdf8', '#a78bfa', '#f59e0b', '#34d399', '#f472b6'];
+
+      scObjs.forEach((o, i) => {
+        const fa = o.frame_appear ?? 0;
+        const fd = o.frame_disappear ?? ((currentTrajectory.frames.length || 1) - 1);
+        const active = (idx >= fa && idx <= fd);
+        const isSel = (selectedObjectIdx === i);
+        if (!active && !isSel) return;
+
+        let bb = null;
+        if (i === 0) {
+          if (Array.isArray(f.wp_bbox_2d) && f.wp_bbox_2d.length === 4) {
+            bb = f.wp_bbox_2d;
+          } else if (f.workpiece_pos) {
+            bb = _projectPosDimsToNorm2D(f.workpiece_pos, o.dims_mm || currentTrajectory.workpiece_dims_mm, intr);
+          }
+        } else {
+          const traj = o.trajectory_6dof || [];
+          const st = traj[idx];
+          if (st && st.visible && st.pos) {
+            bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
+          } else if (Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
+            const vw = videoPlayer.videoWidth || 1280, vh = videoPlayer.videoHeight || 720;
+            const normNeeded = o.best_bbox.some(v => v > 1.5);
+            bb = normNeeded
+              ? [o.best_bbox[0] / vw, o.best_bbox[1] / vh, o.best_bbox[2] / vw, o.best_bbox[3] / vh]
+              : o.best_bbox;
+          } else if (f.workpiece_pos) {
+            const offX = ((i % 2 === 1) ? 1 : -1) * 120;
+            bb = _projectPosDimsToNorm2D([f.workpiece_pos[0] + offX, f.workpiece_pos[1], f.workpiece_pos[2]], o.dims_mm, intr);
+          }
+        }
+        if (!bb) return;
+
+        const x1 = bb[0] * cv.width, y1 = bb[1] * cv.height;
+        const bw = Math.max(8, (bb[2] - bb[0]) * cv.width), bh = Math.max(8, (bb[3] - bb[1]) * cv.height);
+        const color = isSel ? '#38bdf8' : (o.color_hex || fallbackPalette[i % fallbackPalette.length]);
+        _lastDrawnVideoBoxes.push({ objIdx: i, x1, y1, x2: x1 + bw, y2: y1 + bh });
+
+        ctx.save();
+        ctx.globalAlpha = (!hasSel || isSel) ? 0.96 : 0.25;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isSel ? 3.0 : 2.0;
+        ctx.strokeRect(x1, y1, bw, bh);
+        if (isSel) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+          ctx.fillRect(x1, y1, bw, bh);
+        }
+        const labelText = (isSel ? '★ ' : '') + (o.name || o.object_id || `Obj ${i}`);
+        ctx.font = 'bold 10px monospace';
+        const tw = Math.min(cv.width - 8, ctx.measureText(labelText).width + 10);
+        const ly = Math.max(14, y1 - 3);
+        ctx.fillStyle = 'rgba(11, 17, 32, 0.88)';
+        ctx.fillRect(x1, ly - 13, tw, 15);
+        ctx.fillStyle = color;
+        ctx.fillText(labelText, x1 + 5, ly - 2);
+        ctx.restore();
+      });
+    }
+
     function updateFrame(norm) {
       if (!currentTrajectory || !currentTrajectory.frames || !currentTrajectory.frames.length) return;
       const frames = currentTrajectory.frames;
@@ -616,17 +716,8 @@
         e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && (!hasSel || isSel); });
         _applyGroupHighlight(e.group, isSel, hasSel);
       });
-      // Draw 2D object bounding box overlay on video
-      const cv = document.getElementById('videoOverlayCanvas');
-      if (cv && videoPlayer.clientWidth) {
-        cv.width = videoPlayer.clientWidth; cv.height = videoPlayer.clientHeight;
-        const ctx = cv.getContext('2d'); ctx.clearRect(0, 0, cv.width, cv.height);
-        if (Array.isArray(f.wp_bbox_2d) && f.wp_bbox_2d.length === 4) {
-          const [x1, y1, x2, y2] = f.wp_bbox_2d;
-          ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.5;
-          ctx.strokeRect(x1 * cv.width, y1 * cv.height, (x2 - x1) * cv.width, (y2 - y1) * cv.height);
-        }
-      }
+      // Draw synchronized multi-object 2D bounding boxes on video
+      _drawVideo2DOverlay(idx, f, hasSel);
       // Update active/selected state individually for each object row
       const liveEl = document.getElementById('liveActiveObjectsList');
       if (liveEl) {
@@ -766,6 +857,19 @@
       });
       document.getElementById('chkShowObjects').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
       document.getElementById('chkShowLabels').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
+      document.getElementById('chkShowVideoBoxes').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
+      document.getElementById('videoOverlayCanvas').addEventListener('click', e => {
+        const cv = e.currentTarget;
+        const rect = cv.getBoundingClientRect();
+        const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+        let hit = -1;
+        for (let k = _lastDrawnVideoBoxes.length - 1; k >= 0; k--) {
+          const b = _lastDrawnVideoBoxes[k];
+          if (mx >= b.x1 && mx <= b.x2 && my >= b.y1 && my <= b.y2) { hit = b.objIdx; break; }
+        }
+        selectedObjectIdx = (hit === selectedObjectIdx) ? -1 : hit;
+        updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+      });
       timeScrubber.addEventListener('input', e => {
         playTime = parseFloat(e.target.value); videoPlayer.currentTime = playTime;
         document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
