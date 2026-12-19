@@ -1,5 +1,9 @@
 """Opsis — Autonomous Monocular Video-to-3D Object Discovery & Reconstruction."""
 
+from opsis.gemini_3d_builder import (
+    assemble_cad_parts_to_obj,
+    generate_3d_cad_with_gemini,
+)
 from opsis.grounded_sam2_detector import (
     estimate_metric_intrinsics_depth_pro,
     estimate_per_object_metric_depths,

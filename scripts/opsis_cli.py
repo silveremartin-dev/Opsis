@@ -986,8 +986,8 @@ def process_video_shots(
             })
             print(f"  [ID+SCALE] {cid}: " + ", ".join(f"{it['name']} ({it['dims']} mm)" for it in dedup_items), flush=True)
 
-    # ── PASS 6 (GPU Model 5 — Hunyuan3D-2mini/2mv across ALL objects [primary + secondary] in 1 PASS!) ──
-    if use_gpu and states:
+    # ── PASS 6 (GPU Model 5 — Hunyuan3D-2mini/2mv OR 100% Gemini 3D CAD across ALL objects in 1 PASS!) ──
+    if (use_gpu or object_3d_plugin == "gemini3d") and states:
         print(f"[BATCH PASS 6/7] Single-pass 3D Reconstruction ({object_3d_plugin}) for ALL primary & secondary objects...", flush=True)
         from opsis.object_3d_plugins import reconstruct_object_3d_multiview
         for st in states:

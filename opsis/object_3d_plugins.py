@@ -469,13 +469,27 @@ def reconstruct_object_3d_multiview(
 ) -> Tuple[Optional[str], str]:
     """
     Full cascading multi-view 3D reconstruction entry point:
-      1. Native Multi-View `Hunyuan3D-2mv` (when `>= 2` views and `plugin_mode` in `hunyuan3d`/`auto`)
+      0. Dedicated `gemini3d` mode: 100% Gemini Procedural 3D CAD (<=8k faces, .obj + .mtl, zero GPU)
+      1. Native Multi-View `Hunyuan3D-2mv` (when `>= 2` views and `>= 18GB VRAM`)
       2. Level-2 Single-View 360-deg plugins (`Hunyuan3D-2mini` -> `SF3D/TripoSR`)
-      3. Tier-2 Sculpted Silhouette 3D relief mesh (guaranteed non-empty fallback)
+      3. `gemini3d` procedural CAD fallback (when GPU generative plugins fail or offline)
+      4. Tier-2 Sculpted Silhouette 3D relief mesh (guaranteed non-empty fallback)
     """
     valid = [c for c in (crops_rgba or []) if c is not None and getattr(c, "ndim", 0) == 3]
     if not valid:
         return None, "failed"
+
+    if plugin_mode == "gemini3d":
+        from opsis.gemini_3d_builder import generate_3d_cad_with_gemini
+        g_res = generate_3d_cad_with_gemini(
+            object_name=object_name or "Rigid Object",
+            target_dims_mm=target_dims_mm,
+            out_obj_path=out_obj_path,
+            crops_rgba=valid,
+            max_faces=8000,
+        )
+        if g_res is not None:
+            return g_res, "level2_gemini3d_cad"
 
     if len(valid) >= 2 and plugin_mode in ("hunyuan3d", "auto"):
         mv_res = _try_hunyuan3d_mv_gpu(valid, target_dims_mm, out_obj_path)
@@ -495,6 +509,22 @@ def reconstruct_object_3d_multiview(
     )
     if built is not None:
         return built, backend
+
+    # Smart Gemini Procedural 3D CAD fallback before flat silhouette relief
+    if object_name:
+        try:
+            from opsis.gemini_3d_builder import generate_3d_cad_with_gemini
+            g_res = generate_3d_cad_with_gemini(
+                object_name=object_name,
+                target_dims_mm=target_dims_mm,
+                out_obj_path=out_obj_path,
+                crops_rgba=valid,
+                max_faces=8000,
+            )
+            if g_res is not None:
+                return g_res, "level2_gemini3d_cad_fallback"
+        except Exception:
+            pass
 
     if allow_silhouette_fallback:
         try:

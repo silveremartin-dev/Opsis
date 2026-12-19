@@ -142,15 +142,15 @@ def _write_textured_obj(
     out_obj_path: str,
     png_name: str,
 ) -> str:
-    if len(faces) > 25000:
+    if len(faces) > 10000:
         orig_f = len(faces)
-        verts, faces = _decimate_to_target_faces(verts, faces, max_faces=20000)
+        verts, faces = _decimate_to_target_faces(verts, faces, max_faces=8000)
         xmin, xmax = float(verts[:, 0].min()), float(verts[:, 0].max())
         ymin, ymax = float(verts[:, 1].min()), float(verts[:, 1].max())
         us = np.clip((verts[:, 0] - xmin) / max(xmax - xmin, 1e-3), 0.0, 1.0)
         vs = np.clip((verts[:, 1] - ymin) / max(ymax - ymin, 1e-3), 0.0, 1.0)
         uvs = np.column_stack([us, vs])
-        print(f"  [3D-OPT] Auto-decimated mesh {orig_f} -> {len(faces)} triangles for 60 FPS Studio", flush=True)
+        print(f"  [3D-OPT] Auto-decimated mesh {orig_f} -> {len(faces)} triangles (clean <=8k budget)", flush=True)
     base_no_ext = os.path.splitext(out_obj_path)[0]
     mtl_path = base_no_ext + ".mtl"
     mtl_name = os.path.basename(mtl_path)
