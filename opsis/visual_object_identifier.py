@@ -652,3 +652,165 @@ class VisualObjectIdentifier:
             "objects": [primary_entry],
             "multiview_contact_sheet": True,
         }
+
+    def discover_scene_objects_gemini_vision(
+        self,
+        video_path: str,
+        video_title_context: str = "",
+        num_keyframes: int = 5,
+    ) -> List[Dict]:
+        """
+        Gemini-First Full-Frame Grounded Multi-Object Discovery:
+        Samples `num_keyframes` full video frames across the clip, passes each full
+        frame + `video_title_context` (YouTube title / metadata) to Gemini Vision,
+        and asks for ALL visible rigid physical objects with:
+          - exact `name` (brand/model when recognizable)
+          - `box_2d`: `[ymin, xmin, ymax, xmax]` in `0..1000` normalized coordinates
+          - `dims_mm`: `[W, D, H]` in mm
+          - `mass_g`: realistic weight in grams
+          - `role` & `is_manipulated`
+
+        Returns deduplicated object dicts ready to prompt SAM-2.1 and Hunyuan3D.
+        Returns `[]` if `GEMINI_API_KEY` is not set (caller falls back to Florence-2).
+        """
+        if not self.gemini_api_key or not os.path.isfile(video_path):
+            return []
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return []
+        fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        fracs = [0.05, 0.25, 0.50, 0.75, 0.92][: max(1, int(num_keyframes))]
+        sample_indices = sorted({min(total_frames - 1, max(0, int(round(f * (total_frames - 1))))) for f in fracs})
+
+        ctx_line = f"Video title / context: '{video_title_context}'. Use this context when identifying brands/models.\n" if video_title_context else ""
+        prompt = (
+            f"{ctx_line}"
+            "Detect ALL distinct rigid physical objects visible in this scene (do NOT include hands, fingers, arms, person, or the table/desk surface). "
+            "Include manipulated objects, packaging/boxes, tools, keys, cylinders, and notable tabletop objects. "
+            "Return ONLY valid JSON with key 'objects': a list of up to 6 objects, each with: "
+            "name (exact brand/model if recognizable, else concise descriptive name), "
+            "box_2d ([ymin, xmin, ymax, xmax] integers scaled 0 to 1000), "
+            "dims_mm ([width_mm, depth_mm, height_mm] realistic real-world dimensions in millimeters), "
+            "mass_g (realistic weight in grams), "
+            "role ('workpiece' | 'container' | 'tool' | 'accessory'), "
+            "is_manipulated (boolean: true if held or actively manipulated)."
+        )
+
+        env_model = os.environ.get("GEMINI_MODEL", "").strip()
+        model_candidates = [
+            m for m in (env_model, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite") if m
+        ]
+
+        grouped: Dict[str, Dict] = {}
+        from opsis.scene_object_registry import _semantic_object_family
+
+        for f_idx in sample_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                continue
+            h, w = bgr.shape[:2]
+            # Resize full frame cleanly to max 960px wide for fast, high-res Gemini Vision spatial detection
+            scale = min(1.0, 960.0 / max(w, 1))
+            send_bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
+            ok_enc, buf = cv2.imencode(".jpg", send_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if not ok_enc:
+                continue
+            jpg_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+            payload_bytes = json.dumps({
+                "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": jpg_b64}}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+            }).encode("utf-8")
+
+            parsed_objs = []
+            for model_name in model_candidates:
+                try:
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{model_name}:generateContent?key="
+                        + urllib.parse.quote(self.gemini_api_key)
+                    )
+                    req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 15.0)) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    txt = body["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = json.loads(txt)
+                    parsed_objs = parsed.get("objects") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                    if parsed_objs:
+                        break
+                except Exception:
+                    continue
+
+            for item in (parsed_objs or []):
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                bb_raw = item.get("box_2d")
+                if not name or not isinstance(bb_raw, list) or len(bb_raw) != 4:
+                    continue
+                ymin, xmin, ymax, xmax = [float(v) for v in bb_raw]
+                x0 = max(0, min(w - 1, int(round(xmin / 1000.0 * w))))
+                y0 = max(0, min(h - 1, int(round(ymin / 1000.0 * h))))
+                x1 = max(x0 + 16, min(w, int(round(xmax / 1000.0 * w))))
+                y1 = max(y0 + 16, min(h, int(round(ymax / 1000.0 * h))))
+                if (x1 - x0) < 20 or (y1 - y0) < 20:
+                    continue
+
+                crop_bgr = bgr[y0:y1, x0:x1]
+                ok_c, cbuf = cv2.imencode(".jpg", crop_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+                crop_jpeg = cbuf.tobytes() if ok_c else b""
+                area = (x1 - x0) * (y1 - y0)
+
+                fam = _semantic_object_family(name)
+                if fam not in grouped:
+                    grouped[fam] = {
+                        "label": name,
+                        "role": str(item.get("role") or "workpiece"),
+                        "is_manipulated": bool(item.get("is_manipulated", False)),
+                        "estimated_dims_mm": item.get("dims_mm") if (isinstance(item.get("dims_mm"), list) and len(item.get("dims_mm")) == 3) else None,
+                        "estimated_mass_g": float(item["mass_g"]) if isinstance(item.get("mass_g"), (int, float)) else None,
+                        "frame_appear": f_idx,
+                        "frame_disappear": f_idx,
+                        "best_area": area,
+                        "best_frame_idx": f_idx,
+                        "best_bbox": [x0, y0, x1, y1],
+                        "crop_jpeg": crop_jpeg,
+                        "multi_angle_crops": [{"frame_idx": f_idx, "crop_jpeg": crop_jpeg, "bbox": [x0, y0, x1, y1]}],
+                        "detections_count": 1,
+                        "provider": "gemini_vision_grounded",
+                    }
+                else:
+                    rec = grouped[fam]
+                    rec["frame_appear"] = min(rec["frame_appear"], f_idx)
+                    rec["frame_disappear"] = max(rec["frame_disappear"], f_idx)
+                    rec["is_manipulated"] = bool(rec["is_manipulated"] or item.get("is_manipulated", False))
+                    rec["detections_count"] += 1
+                    if len(rec["multi_angle_crops"]) < 6:
+                        rec["multi_angle_crops"].append({"frame_idx": f_idx, "crop_jpeg": crop_jpeg, "bbox": [x0, y0, x1, y1]})
+                    if area > rec["best_area"]:
+                        rec["best_area"] = area
+                        rec["best_frame_idx"] = f_idx
+                        rec["best_bbox"] = [x0, y0, x1, y1]
+                        rec["crop_jpeg"] = crop_jpeg
+                        if len(name) > len(rec["label"]):
+                            rec["label"] = name
+
+        cap.release()
+        out = sorted(grouped.values(), key=lambda d: (not d["is_manipulated"], -d["detections_count"], -d["best_area"]))
+        for rec in out:
+            fa, fd = rec["frame_appear"], rec["frame_disappear"]
+            # Pad appearance range slightly to half-step around sampled keyframes
+            pad = max(1, total_frames // max(2 * len(sample_indices), 2))
+            rec["frame_appear"] = max(0, fa - pad)
+            rec["frame_disappear"] = min(total_frames - 1, fd + pad)
+            rec["intervals"] = [{
+                "frame_in": rec["frame_appear"],
+                "frame_out": rec["frame_disappear"],
+                "t_in": round(rec["frame_appear"] / max(fps, 1.0), 2),
+                "t_out": round(rec["frame_disappear"] / max(fps, 1.0), 2),
+            }]
+        if out:
+            print(f"  [Gemini-Grounded] Discovered {len(out)} object(s) across {len(sample_indices)} keyframes: " + ", ".join(d["label"] for d in out), flush=True)
+        return out

@@ -508,34 +508,56 @@ def extract_objects_from_shot(
     }
 
 
-def _discover_tracks_florence2_first(
-    mp4_path: str,
+def _resolve_video_title_context(clip_id: str) -> str:
+    """
+    Recovers human-readable video title / product context from `data/youtube_curated_sources.json`
+    or `data/clips/<clip_id>.json` so Gemini Vision receives the same source-video context
+    a human sees (e.g. 'Victorinox Swiss Army Knife', 'American Lock 1100 Padlock').
+    """
+    vid_id = ""
+    if clip_id.startswith("yt_") and "_shot" in clip_id:
+        vid_id = clip_id[3:].split("_shot")[0]
+    curated_p = os.path.join(REPO_ROOT, "data", "youtube_curated_sources.json")
+    if vid_id and os.path.isfile(curated_p):
+        try:
+            with open(curated_p, "r", encoding="utf-8") as f:
+                sources = json.load(f)
+            entries = sources.get("sources") if isinstance(sources, dict) else (sources if isinstance(sources, list) else [])
+            for item in (entries or []):
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or item.get("youtube_url") or "")
+                if vid_id in url:
+                    parts = [item.get("workpiece") or item.get("title") or "", item.get("channel") or "", item.get("notes") or ""]
+                    ctx = " — ".join(str(p).strip() for p in parts if p and str(p).strip())
+                    if ctx:
+                        return ctx
+        except Exception:
+            pass
+    meta_p = os.path.join(CLIPS_DIR, f"{clip_id}.json")
+    if os.path.isfile(meta_p):
+        try:
+            with open(meta_p, "r", encoding="utf-8") as f:
+                m = json.load(f)
+            wp = str(m.get("workpiece") or "").strip()
+            if wp and wp.lower() not in ("unknown object", "scene object", "manipulated object") and not wp.startswith("yt_"):
+                return wp
+        except Exception:
+            pass
+    return ""
+
+
+def _convert_grounded_dicts_to_tracks(
+    raw_objs: List[Dict],
     w: int,
     h: int,
     fps: float,
-    dur_sec: float,
     has_hands: bool,
     max_objects: int = 6,
-) -> Tuple[List[ObjectTrack], List[Dict]]:
-    """
-    Semantic-first discovery: runs `Florence2ObjectDetector` across the full clip
-    to locate real rigid objects with clean bounding boxes, frame ranges, and
-    multi-angle crops — eliminating blind OpenCV Canny background patches.
-    Returns `(tracks, raw_florence_dicts)`.
-    """
-    scan_interval = max(1.2, min(2.5, dur_sec / 20.0)) if dur_sec > 0 else 2.0
-    try:
-        florence_objs = Florence2ObjectDetector().scan_video_objects(
-            mp4_path, interval_sec=scan_interval, max_frames=24
-        )
-    except Exception:
-        florence_objs = []
-
-    if not florence_objs:
-        return [], []
-
+) -> List[ObjectTrack]:
+    """Converts Gemini-grounded or Florence-2 object dicts into canonical `ObjectTrack` instances."""
     tracks: List[ObjectTrack] = []
-    for idx_f, fo in enumerate(florence_objs[:max_objects]):
+    for idx_f, fo in enumerate(raw_objs[:max_objects]):
         bb = fo.get("best_bbox") or [0, 0, w, h]
         x0, y0, x1, y1 = [int(round(v)) for v in bb]
         bbox_norm = (
@@ -547,7 +569,6 @@ def _discover_tracks_florence2_first(
         area_norm = max(0.001, (bbox_norm[2] - bbox_norm[0]) * (bbox_norm[3] - bbox_norm[1]))
         ar = (x1 - x0) / max(1.0, float(y1 - y0))
 
-        # Decode harvested multi-angle JPEG crops into RGBA arrays
         views: List[ObjectObservation] = []
         raw_crops = fo.get("multi_angle_crops") or (
             [{"frame_idx": int(fo.get("best_frame_idx", 0)), "crop_jpeg": fo.get("crop_jpeg", b"")}]
@@ -582,7 +603,7 @@ def _discover_tracks_florence2_first(
         tr = ObjectTrack(
             track_id=f"obj_{idx_f}",
             label=str(fo.get("label", f"object_{idx_f}")),
-            is_manipulated=True,
+            is_manipulated=bool(fo.get("is_manipulated", idx_f == 0)),
             held_by="RH" if (has_hands and idx_f == 0) else ("LH" if has_hands else "TABLETOP"),
             frame_appear=fa,
             frame_disappear=fd,
@@ -592,13 +613,36 @@ def _discover_tracks_florence2_first(
             observations=list(views),
             harvested_views=list(views),
         )
-        # Attach Florence-2 pixel bbox & best frame for SAM-2 prompting and Studio 2D Boxes
         tr.best_bbox = [x0, y0, x1, y1]
         tr.best_frame_idx = int(fo.get("best_frame_idx", fa))
         tr.intervals = fo.get("intervals") or [{"t_in": tr.t_appear_sec, "t_out": tr.t_disappear_sec, "frame_in": fa, "frame_out": fd}]
+        tr.vlm_dims_mm = fo.get("estimated_dims_mm")
+        tr.vlm_mass_g = fo.get("estimated_mass_g")
+        tr.vlm_provider = fo.get("provider", "")
         tracks.append(tr)
+    return tracks
 
-    return tracks, florence_objs
+
+def _discover_tracks_florence2_first(
+    mp4_path: str,
+    w: int,
+    h: int,
+    fps: float,
+    dur_sec: float,
+    has_hands: bool,
+    max_objects: int = 6,
+) -> Tuple[List[ObjectTrack], List[Dict]]:
+    """Offline GPU fallback: runs `Florence2ObjectDetector` across the full clip."""
+    scan_interval = max(1.2, min(2.5, dur_sec / 20.0)) if dur_sec > 0 else 2.0
+    try:
+        florence_objs = Florence2ObjectDetector().scan_video_objects(
+            mp4_path, interval_sec=scan_interval, max_frames=24
+        )
+    except Exception:
+        florence_objs = []
+    if not florence_objs:
+        return [], []
+    return _convert_grounded_dicts_to_tracks(florence_objs, w, h, fps, has_hands, max_objects=max_objects), florence_objs
 
 
 def _segment_tracks_with_sam2_batch(states: List[Dict], has_hands: bool) -> str:
@@ -735,8 +779,15 @@ def process_video_shots(
         fx, fy, cx, cy = estimate_youtube_camera_intrinsics(w, h)
 
         tracks: List[ObjectTrack] = []
-        discovery_backend = "florence2_first"
-        if use_gpu:
+        video_ctx = _resolve_video_title_context(clip_id)
+        discovery_backend = "gemini_vision_grounded"
+        g_ident = VisualObjectIdentifier()
+        if g_ident.gemini_api_key:
+            g_objs = g_ident.discover_scene_objects_gemini_vision(mp4, video_title_context=video_ctx, num_keyframes=5)
+            if g_objs:
+                tracks = _convert_grounded_dicts_to_tracks(g_objs, w, h, fps, has_hands, max_objects=6)
+        if not tracks and use_gpu:
+            discovery_backend = "florence2_first"
             tracks, _ = _discover_tracks_florence2_first(mp4, w, h, fps, dur_sec, has_hands=has_hands, max_objects=6)
         if not tracks:
             discovery_backend = "opencv_fallback"
@@ -818,18 +869,31 @@ def process_video_shots(
 
             for idx_t, tr in enumerate(st["tracks"]):
                 crops = [v.crop_rgba for v in (tr.harvested_views or []) if v.crop_rgba is not None]
-                v_res = (
-                    identifier.identify_from_multiview_crops(crops, hint_label=tr.label, allow_web_lookup=True)
-                    if crops else None
-                )
-                if v_res is None and idx_t == 0:
-                    v_res = identifier.identify_and_ground(video_path=st["mp4"], hint_label=tr.label or cid, allow_web_lookup=True)
-                vm_i = (v_res or {}).get("visual_match") or {}
-                v_name = vm_i.get("identified_name") if vm_i.get("provider") not in (None, "catalog_fallback") else (tr.label or cid)
-                if str(v_name).strip().lower() in ("unknown object", "unknown", "none", ""):
-                    v_name = tr.label or cid
-                v_dims = vm_i.get("estimated_dims_mm")
-                v_mass = vm_i.get("estimated_mass_g")
+                # Reuse Gemini-grounded full-frame name/dims directly when Pass 1 already identified this track!
+                if getattr(tr, "vlm_provider", "") == "gemini_vision_grounded" and getattr(tr, "vlm_dims_mm", None):
+                    vm_i = {
+                        "identified_name": tr.label,
+                        "provider": "gemini_vision_grounded",
+                        "confidence": 0.90,
+                        "estimated_dims_mm": list(tr.vlm_dims_mm),
+                        "estimated_mass_g": tr.vlm_mass_g,
+                    }
+                    v_name = tr.label
+                    v_dims = list(tr.vlm_dims_mm)
+                    v_mass = tr.vlm_mass_g
+                else:
+                    v_res = (
+                        identifier.identify_from_multiview_crops(crops, hint_label=tr.label, allow_web_lookup=True)
+                        if crops else None
+                    )
+                    if v_res is None and idx_t == 0:
+                        v_res = identifier.identify_and_ground(video_path=st["mp4"], hint_label=tr.label or cid, allow_web_lookup=True)
+                    vm_i = (v_res or {}).get("visual_match") or {}
+                    v_name = vm_i.get("identified_name") if vm_i.get("provider") not in (None, "catalog_fallback") else (tr.label or cid)
+                    if str(v_name).strip().lower() in ("unknown object", "unknown", "none", ""):
+                        v_name = tr.label or cid
+                    v_dims = vm_i.get("estimated_dims_mm")
+                    v_mass = vm_i.get("estimated_mass_g")
                 spec_i = resolver.resolve(v_name, visual_dims_mm=v_dims)
                 dims_i = (
                     list(v_dims)
@@ -1046,6 +1110,7 @@ def process_video_shots(
             target_dims_mm=dims,
             multiview_coverage=st["primary_mv_geom_obj"].coverage_score if st["primary_mv_geom_obj"] else 0.0,
             reference_crop_rgba=st["primary_crops"][0] if st["primary_crops"] else None,
+            vlm_dims_mm=vm.get("estimated_dims_mm") if isinstance(vm, dict) else None,
         )
         traj = {
             "clip_id": cid, "engine": "Opsis", "has_hands": has_hands, "youtube_url": "",

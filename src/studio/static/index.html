@@ -182,9 +182,10 @@
           </div>
           <input type="range" id="timeScrubber" min="0" max="10" step="0.01" value="0" style="width:100%;">
           <div style="display:flex; gap:6px; align-items:center;">
-            <button id="btnPrevFrame" class="btn">-1f</button>
-            <button id="btnPlayPause" class="btn btn-primary">▶ Play</button>
-            <button id="btnNextFrame" class="btn">+1f</button>
+            <button id="btnPrevFrame" class="btn" title="Previous frame (-1f)">⏮ -1f</button>
+            <button id="btnPlayPause" class="btn btn-primary" title="Play / Pause at 1.0x speed">▶ Play 1x</button>
+            <button id="btnPlaySlow" class="btn" style="border-color:#0891b2; color:#38bdf8;" title="Play at 1/10th slow-motion speed (0.1x)">🐢 Play ×1/10</button>
+            <button id="btnNextFrame" class="btn" title="Next frame (+1f)">+1f ⏭</button>
           </div>
         </div>
         <div class="card">
@@ -195,12 +196,12 @@
 
       <!-- Tab 2: Scene Info (Camera Intrinsics, Depth Cues & Hands Detection) -->
       <div id="panelLeftScene" class="tab-panel" style="display:none;">
-        <div class="card" id="sceneQualityCard" style="border-color:#065f46;">
+        <div class="card" id="sceneQualityCard" style="border-color:#1e293b;">
           <div class="card-title">
-            <span>Quality Gate &amp; Quarantine</span>
-            <span id="lblSceneQualityBadge" style="font-size:9px; padding:2px 6px; border-radius:4px; background:#064e3b; color:#6ee7b7;">CERTIFIED</span>
+            <span>3D Quality Audit</span>
+            <span id="lblSceneQualityBadge" style="font-size:9px; padding:2px 6px; border-radius:4px; background:#0f172a; color:#38bdf8; border:1px solid #334155;">Score: —</span>
           </div>
-          <div id="sceneQuarantineReasons" style="font-size:10px; font-family:monospace; color:#94a3b8; line-height:1.45;">All 3D object quality checks passed.</div>
+          <div id="sceneQuarantineReasons" style="font-size:10px; font-family:monospace; color:#94a3b8; line-height:1.45;">—</div>
         </div>
 
         <div class="card">
@@ -223,13 +224,8 @@
         </div>
 
         <div class="card" style="border-color:#0e7490;">
-          <div class="card-title"><span>Hands &amp; Metric Ruler</span></div>
+          <div class="card-title"><span>Hands Detection</span></div>
           <div class="meta-row"><span>Hands Detected in Scene:</span><span id="lblHandsDetected" class="meta-val" style="color:#34d399;">—</span></div>
-          <label class="pill" style="border-color:#0284c7; color:#7dd3fc; justify-content:space-between; width:100%; padding:6px 8px;" title="Enable hand skin masking and 86 mm adult palm metric scale calibration. Uncheck for hand-free scenes.">
-            <span>Video contains hands (use 86mm palm ruler)</span>
-            <input type="checkbox" id="chkHasHands" checked style="accent-color:#38bdf8; cursor:pointer;">
-          </label>
-          <div class="meta-row"><span>Active Scale Mode:</span><span id="lblHandsMode" class="meta-val">—</span></div>
         </div>
       </div>
 
@@ -777,12 +773,16 @@
     }
 
     async function selectClip(cid) {
+      pausePlayback();
       const c = clipsCatalog.find(x => x.id === cid) || rejectedClips.find(x => x.id === cid);
       if (!c) return;
       currentClip = c;
       if (clipsCatalog.some(x => x.id === cid)) clipSelect.value = cid;
+      videoPlayer.pause();
+      videoPlayer.playbackRate = 1.0;
       videoPlayer.src = c.video_url; videoPlayer.load();
-      timeScrubber.max = c.duration_sec; timeScrubber.value = 0; playTime = 0;
+      timeScrubber.max = c.duration_sec; timeScrubber.value = 0; playTime = 0; lastRenderedFrameIdx = -1;
+      document.getElementById('timeCurrent').textContent = '0.00s';
       document.getElementById('timeDuration').textContent = `${c.duration_sec.toFixed(2)}s`;
       document.getElementById('lblParentVideo').textContent = c.parent_video || '—';
       document.getElementById('lblWorkpiece').textContent = c.workpiece || '—';
@@ -800,23 +800,23 @@
       const qReasons = Array.isArray(c.quarantine_reasons) ? c.quarantine_reasons : [];
       const isQuarantined = (c.quality_gate_status === 'REJECTED' || qReasons.length > 0);
       if (qCard && qBadge && qReasonsEl) {
+        const qaScore = c.output_validation && c.output_validation.filter_score !== undefined ? Number(c.output_validation.filter_score).toFixed(3) : '—';
         if (isQuarantined) {
           qCard.style.borderColor = '#991b1b';
           qCard.style.background = '#14080b';
-          qBadge.textContent = 'QUARANTINED';
+          qBadge.textContent = `QUARANTINED (${qaScore})`;
           qBadge.style.background = '#991b1b';
           qBadge.style.color = '#fecaca';
           qReasonsEl.style.color = '#fca5a5';
           qReasonsEl.innerHTML = qReasons.map(r => `<div>• ${r}</div>`).join('') || 'Rejected by 3D Auto-QA quality gate.';
         } else {
-          qCard.style.borderColor = '#065f46';
+          qCard.style.borderColor = '#1e293b';
           qCard.style.background = '#0f172a';
-          qBadge.textContent = 'CERTIFIED';
-          qBadge.style.background = '#064e3b';
-          qBadge.style.color = '#6ee7b7';
+          qBadge.textContent = `Score: ${qaScore}`;
+          qBadge.style.background = '#0f172a';
+          qBadge.style.color = '#38bdf8';
           qReasonsEl.style.color = '#94a3b8';
-          const qaScore = c.output_validation && c.output_validation.filter_score !== undefined ? ` (3D QA score: ${c.output_validation.filter_score})` : '';
-          qReasonsEl.textContent = `Passed Opsis 3D quality gate${qaScore}.`;
+          qReasonsEl.textContent = `3D Auto-QA Score: ${qaScore}`;
         }
       }
 
@@ -861,19 +861,17 @@
         ? `Fixed Monocular Tabletop (${Math.round(frontRatio * 100)}% POV)`
         : 'Monocular RGB (Uncalibrated)';
 
-      // Detect whether hands are present in this scene and sync the checkbox
+      // Report whether hands were detected in this scene (read-only metadata)
       const frames = (currentTrajectory && currentTrajectory.frames) || [];
       const nonZero = (pts) => Array.isArray(pts) && pts.some(p => Math.abs(p[0]) > 1e-3 || Math.abs(p[1]) > 1e-3 || Math.abs(p[2]) > 1e-3);
       const hasRH = frames.some(fr => nonZero(fr.rh_joints));
       const hasLH = frames.some(fr => nonZero(fr.lh_joints));
-      const detectedHands = hasRH || hasLH;
+      const detectedHands = hasRH || hasLH || Boolean(c.has_hands);
       document.getElementById('lblHandsDetected').textContent = (hasRH && hasLH)
         ? 'Yes — Bimanual (LH + RH)'
-        : (hasRH ? 'Yes — Right Hand (RH)' : (hasLH ? 'Yes — Left Hand (LH)' : 'No hands detected'));
+        : (hasRH ? 'Yes — Right Hand (RH)' : (hasLH ? 'Yes — Left Hand (LH)' : (c.has_hands ? 'Yes (scene marked with hands)' : 'No hands detected')));
       document.getElementById('lblHandsDetected').style.color = detectedHands ? '#34d399' : '#94a3b8';
-      chkHasHands.checked = detectedHands || Boolean(c.has_hands);
-      document.getElementById('discoverModeBadge').textContent = chkHasHands.checked ? 'Hands: ON' : 'Hands: OFF';
-      document.getElementById('lblHandsMode').textContent = chkHasHands.checked ? 'Hands ON (86mm Palm Ruler + Skin Mask)' : 'Hands OFF (Pure Object / Orbit Mode)';
+      document.getElementById('discoverModeBadge').textContent = detectedHands ? 'Hands: Yes' : 'Hands: No';
 
       document.getElementById('lblIdName').textContent = vid.identified_name || c.workpiece || '—';
       document.getElementById('lblIdProv').textContent = vid.provider || '—';
@@ -903,16 +901,97 @@
       if (clipsCatalog.length) selectClip(clipsCatalog[0].id);
     }
 
+    let playbackSpeed = 1.0;
+    let lastRenderedFrameIdx = -1;
+
+    function updatePlayButtonsUI() {
+      const b1 = document.getElementById('btnPlayPause');
+      const bSlow = document.getElementById('btnPlaySlow');
+      if (!isPlaying) {
+        if (b1) b1.textContent = '▶ Play 1x';
+        if (bSlow) bSlow.textContent = '🐢 Play ×1/10';
+      } else if (Math.abs(playbackSpeed - 0.1) < 0.05) {
+        if (b1) b1.textContent = '▶ Play 1x';
+        if (bSlow) bSlow.textContent = '⏸ Pause ×1/10';
+      } else {
+        if (b1) b1.textContent = '⏸ Pause';
+        if (bSlow) bSlow.textContent = '🐢 Play ×1/10';
+      }
+    }
+
+    function pausePlayback() {
+      isPlaying = false;
+      if (animId) { cancelAnimationFrame(animId); animId = null; }
+      if (videoPlayer) videoPlayer.pause();
+      updatePlayButtonsUI();
+    }
+
+    function togglePlay(rate) {
+      if (!currentClip) return;
+      if (isPlaying && Math.abs(playbackSpeed - rate) < 0.05) {
+        pausePlayback();
+        return;
+      }
+      playbackSpeed = rate;
+      const dur = currentClip.duration_sec || videoPlayer.duration || 10;
+      if (playTime >= dur - 0.05) {
+        playTime = 0;
+        videoPlayer.currentTime = 0;
+      }
+      isPlaying = true;
+      updatePlayButtonsUI();
+      if (rate >= 0.5) {
+        videoPlayer.playbackRate = rate;
+        if (Math.abs(videoPlayer.currentTime - playTime) > 0.12) videoPlayer.currentTime = playTime;
+        videoPlayer.play().catch(() => {});
+      } else {
+        videoPlayer.pause();
+      }
+      lastTs = performance.now();
+      let lastSeekTs = 0;
+      if (animId) cancelAnimationFrame(animId);
+      const step = (ts) => {
+        if (!isPlaying) return;
+        const dt = Math.min(0.1, (ts - lastTs) / 1000);
+        lastTs = ts;
+        const d = currentClip ? (currentClip.duration_sec || videoPlayer.duration || 10) : 10;
+        if (playbackSpeed >= 0.5 && !videoPlayer.paused && videoPlayer.readyState >= 2) {
+          playTime = videoPlayer.currentTime;
+        } else {
+          playTime = Math.min(d, playTime + dt * playbackSpeed);
+          if (!videoPlayer.seeking && (ts - lastSeekTs) >= 35) {
+            videoPlayer.currentTime = playTime;
+            lastSeekTs = ts;
+          }
+        }
+        // Stop cleanly at end of video (NEVER loop, NEVER jump to another clip)
+        if (playTime >= d - 0.01 || (playbackSpeed >= 0.5 && videoPlayer.ended)) {
+          playTime = d;
+          timeScrubber.value = d;
+          document.getElementById('timeCurrent').textContent = `${d.toFixed(2)}s`;
+          updateFrame(1.0);
+          pausePlayback();
+          return;
+        }
+        timeScrubber.value = playTime;
+        document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+        const fps = (currentClip && currentClip.fps) ? currentClip.fps : 30;
+        const fIdx = Math.round(playTime * fps);
+        if (fIdx !== lastRenderedFrameIdx) {
+          lastRenderedFrameIdx = fIdx;
+          updateFrame(playTime / Math.max(0.1, d));
+        }
+        animId = requestAnimationFrame(step);
+      };
+      animId = requestAnimationFrame(step);
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
       initThree();
       loadClips();
       clipSelect.addEventListener('change', e => selectClip(e.target.value));
       document.getElementById('btnPrevClip').onclick = () => { if (clipSelect.selectedIndex > 0) selectClip(clipSelect.options[clipSelect.selectedIndex - 1].value); };
       document.getElementById('btnNextClip').onclick = () => { if (clipSelect.selectedIndex < clipSelect.options.length - 1) selectClip(clipSelect.options[clipSelect.selectedIndex + 1].value); };
-      chkHasHands.addEventListener('change', () => {
-        document.getElementById('discoverModeBadge').textContent = chkHasHands.checked ? 'Hands: ON' : 'Hands: OFF';
-        document.getElementById('lblHandsMode').textContent = chkHasHands.checked ? 'Hands ON (86mm Palm Ruler + Skin Mask)' : 'Hands OFF (Pure Object / Orbit Mode)';
-      });
       document.getElementById('chkShowObjects').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
       document.getElementById('chkShowLabels').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
       document.getElementById('chkShowVideoBoxes').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
@@ -925,33 +1004,29 @@
           const b = _lastDrawnVideoBoxes[k];
           if (mx >= b.x1 && mx <= b.x2 && my >= b.y1 && my <= b.y2) { hit = b.objIdx; break; }
         }
-        selectedObjectIdx = (hit === selectedObjectIdx) ? -1 : hit;
-        updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+        if (hit >= 0) {
+          selectedObjectIdx = (hit === selectedObjectIdx) ? -1 : hit;
+          updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+        } else if (selectedObjectIdx >= 0) {
+          selectedObjectIdx = -1;
+          updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+        } else {
+          // Clicking directly on the video toggles Play/Pause cleanly
+          togglePlay(1.0);
+        }
       });
+      videoPlayer.addEventListener('ended', () => pausePlayback());
       timeScrubber.addEventListener('input', e => {
+        pausePlayback();
         playTime = parseFloat(e.target.value); videoPlayer.currentTime = playTime;
         document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
+        lastRenderedFrameIdx = -1;
         updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
       });
-      document.getElementById('btnPlayPause').onclick = () => {
-        isPlaying = !isPlaying;
-        document.getElementById('btnPlayPause').textContent = isPlaying ? '⏸ Pause' : '▶ Play';
-        if (isPlaying) {
-          videoPlayer.play().catch(() => {});
-          lastTs = performance.now();
-          const step = (ts) => {
-            if (!isPlaying) return;
-            const dur = currentClip ? currentClip.duration_sec : 10;
-            playTime = (playTime + (ts - lastTs) / 1000) % dur; lastTs = ts;
-            timeScrubber.value = playTime; document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`;
-            updateFrame(playTime / dur);
-            animId = requestAnimationFrame(step);
-          };
-          animId = requestAnimationFrame(step);
-        } else { videoPlayer.pause(); if (animId) cancelAnimationFrame(animId); }
-      };
-      document.getElementById('btnPrevFrame').onclick = () => { const dt = 1 / (currentClip ? currentClip.fps : 30); playTime = Math.max(0, playTime - dt); timeScrubber.value = playTime; videoPlayer.currentTime = playTime; updateFrame(playTime / (currentClip ? currentClip.duration_sec : 1)); };
-      document.getElementById('btnNextFrame').onclick = () => { const dt = 1 / (currentClip ? currentClip.fps : 30); const dur = currentClip ? currentClip.duration_sec : 10; playTime = Math.min(dur, playTime + dt); timeScrubber.value = playTime; videoPlayer.currentTime = playTime; updateFrame(playTime / dur); };
+      document.getElementById('btnPlayPause').onclick = () => togglePlay(1.0);
+      document.getElementById('btnPlaySlow').onclick = () => togglePlay(0.1);
+      document.getElementById('btnPrevFrame').onclick = () => { pausePlayback(); const dt = 1 / (currentClip ? currentClip.fps : 30); playTime = Math.max(0, playTime - dt); timeScrubber.value = playTime; videoPlayer.currentTime = playTime; document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`; lastRenderedFrameIdx = -1; updateFrame(playTime / (currentClip ? currentClip.duration_sec : 1)); };
+      document.getElementById('btnNextFrame').onclick = () => { pausePlayback(); const dt = 1 / (currentClip ? currentClip.fps : 30); const dur = currentClip ? currentClip.duration_sec : 10; playTime = Math.min(dur, playTime + dt); timeScrubber.value = playTime; videoPlayer.currentTime = playTime; document.getElementById('timeCurrent').textContent = `${playTime.toFixed(2)}s`; lastRenderedFrameIdx = -1; updateFrame(playTime / dur); };
 
       const leftTabs = [
         ['tabLeftVideoBtn', 'panelLeftVideo'],

@@ -62,9 +62,11 @@ def audit_reconstructed_object_3d(
     target_dims_mm: Sequence[float],
     multiview_coverage: float = 0.0,
     reference_crop_rgba: Optional[np.ndarray] = None,
+    vlm_dims_mm: Optional[Sequence[float]] = None,
 ) -> Dict:
     """
-    Computes an objective 3D reconstruction quality audit for one object asset.
+    Computes an objective 3D reconstruction quality audit for one object asset,
+    including VLM-vs-3D shape/aspect coherence verification.
     """
     if not obj_path or not os.path.isfile(obj_path):
         score = round(0.25 + 0.25 * float(np.clip(multiview_coverage, 0.0, 1.0)), 3)
@@ -72,10 +74,12 @@ def audit_reconstructed_object_3d(
             "status": "REVIEW",
             "filter_score": score,
             "mesh_present": False,
+            "rejection_reasons": ["No 3D mesh reconstructed for primary object."],
             "checks": {
                 "geometry_valid": False,
                 "watertight": False,
                 "dim_accuracy": 0.0,
+                "vlm_coherence": 0.0,
                 "silhouette_iou": 0.0,
                 "multiview_coverage": round(float(np.clip(multiview_coverage, 0.0, 1.0)), 3),
             },
@@ -88,31 +92,45 @@ def audit_reconstructed_object_3d(
                 "status": "REJECTED",
                 "filter_score": 0.0,
                 "mesh_present": True,
+                "rejection_reasons": ["Empty or degenerate 3D mesh geometry."],
                 "checks": {"geometry_valid": False},
             }
 
         extents = np.asarray(mesh.extents, dtype=np.float64)
         target = np.maximum(np.asarray(target_dims_mm[:3], dtype=np.float64), 1.0)
-        # Compare sorted extents so axis convention differences don't unfairly penalize accuracy
         rel_err = float(np.mean(np.abs(np.sort(extents) - np.sort(target)) / np.sort(target)))
         dim_acc = float(np.clip(1.0 - rel_err, 0.0, 1.0))
+
+        # VLM-vs-3D aspect-ratio coherence check
+        vlm_coherence = 1.0
+        rejection_reasons = []
+        if vlm_dims_mm and len(vlm_dims_mm) == 3 and all(float(v) > 1.0 for v in vlm_dims_mm):
+            v_sorted = np.sort(np.asarray(vlm_dims_mm, dtype=np.float64))
+            m_sorted = np.sort(extents)
+            v_ratio = v_sorted / max(float(v_sorted[-1]), 1e-4)
+            m_ratio = m_sorted / max(float(m_sorted[-1]), 1e-4)
+            aspect_diff = float(np.mean(np.abs(v_ratio - m_ratio)))
+            vlm_coherence = float(np.clip(1.0 - aspect_diff * 1.5, 0.0, 1.0))
+            if vlm_coherence < 0.45:
+                rejection_reasons.append(f"3D mesh proportions contradict VLM expected dims (coherence={vlm_coherence:.2f}).")
 
         watertight = bool(mesh.is_watertight)
         sil_iou = 0.0
         if reference_crop_rgba is not None and reference_crop_rgba.ndim == 3 and reference_crop_rgba.shape[2] == 4:
             sil_iou = _orthographic_silhouette_iou(mesh, reference_crop_rgba[:, :, 3])
         else:
-            sil_iou = 0.65  # Neutral when no reference alpha mask is provided
+            sil_iou = 0.65
 
         cov = float(np.clip(multiview_coverage, 0.0, 1.0))
         score = (
-            0.35 * dim_acc
-            + 0.30 * sil_iou
-            + 0.20 * (1.0 if watertight else 0.55)
+            0.30 * dim_acc
+            + 0.25 * sil_iou
+            + 0.15 * vlm_coherence
+            + 0.15 * (1.0 if watertight else 0.55)
             + 0.15 * max(cov, 0.25)
         )
         score = round(float(np.clip(score, 0.0, 1.0)), 3)
-        status = "CERTIFIED" if score >= 0.55 else ("REVIEW" if score >= 0.35 else "REJECTED")
+        status = "CERTIFIED" if (score >= 0.55 and vlm_coherence >= 0.45) else ("REVIEW" if score >= 0.35 else "REJECTED")
 
         return {
             "status": status,
@@ -120,10 +138,12 @@ def audit_reconstructed_object_3d(
             "mesh_present": True,
             "num_vertices": int(len(mesh.vertices)),
             "num_faces": int(len(mesh.faces)),
+            "rejection_reasons": rejection_reasons,
             "checks": {
                 "geometry_valid": True,
                 "watertight": watertight,
                 "dim_accuracy": round(dim_acc, 3),
+                "vlm_coherence": round(vlm_coherence, 3),
                 "silhouette_iou": round(sil_iou, 3),
                 "multiview_coverage": round(cov, 3),
             },
