@@ -292,7 +292,11 @@ class DynamicSceneObjectRegistry:
                         continue
 
                 spec = self.resolver.resolve(f_label, visual_dims_mm=est_dims)
-                final_dims = est_dims if (est_dims and len(est_dims) == 3 and "vlm_dims" in spec.source or spec.source == "volumetric_density_estimate") else list(spec.dims_mm)
+                final_dims = (
+                    list(est_dims)
+                    if (est_dims and len(est_dims) == 3 and ("vlm_dims" in spec.source or spec.source == "volumetric_density_estimate"))
+                    else list(spec.dims_mm)
+                )
                 final_mass = est_mass if (est_mass is not None and (spec.source == "volumetric_density_estimate" or "vlm_dims" in spec.source)) else spec.mass_g
                 s_role, s_fn = infer_role_and_function(f_label, default_role="tool")
 
