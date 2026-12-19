@@ -351,13 +351,19 @@ class VisualObjectIdentifier:
         except Exception:
             return None
 
-    def _query_gemini_vision(self, jpg_bytes: bytes, frame_idx: int) -> Optional[VisualObjectMatch]:
+    def _query_gemini_vision(self, jpg_bytes: bytes, frame_idx: int, context_hint: str = "") -> Optional[VisualObjectMatch]:
         """Calls Gemini multimodal vision to identify exact object brand/model & physical specs."""
         if not self.gemini_api_key:
             return None
         try:
+            ctx_prefix = (
+                f"Source video title / context: '{context_hint}'. Use this context when identifying the exact brand/model.\n"
+                if (context_hint and not context_hint.startswith("yt_") and context_hint.lower() not in ("object", "unknown object"))
+                else ""
+            )
             prompt = (
-                "Identify the primary rigid physical object being manipulated by human hands in this image. "
+                f"{ctx_prefix}"
+                "Identify the primary rigid physical object shown in this image. "
                 "Return ONLY valid JSON with keys: "
                 "product_name (exact brand and model if recognizable, else concise object name), "
                 "candidates (list of up to 3 plausible product names), "
@@ -366,37 +372,35 @@ class VisualObjectIdentifier:
                 "material (short material string), "
                 "confidence (0.0 to 1.0)."
             )
-            payload = {
-                "contents": [
-                    {
-                        "parts": [
-                            {"text": prompt},
-                            {
-                                "inline_data": {
-                                    "mime_type": "image/jpeg",
-                                    "data": base64.b64encode(jpg_bytes).decode("ascii"),
-                                }
-                            },
-                        ]
-                    }
-                ],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-            }
-            payload_bytes = json.dumps(payload).encode("utf-8")
             env_model = os.environ.get("GEMINI_MODEL", "").strip()
             model_candidates = [
                 m for m in (
                     env_model,
-                    "gemini-3.5-flash-lite",
-                    "gemini-flash-lite-latest",
-                    "gemini-3.5-flash",
+                    "gemini-2.5-flash",
                     "gemini-flash-latest",
+                    "gemini-2.5-flash-lite",
+                    "gemini-flash-lite-latest",
                 )
                 if m
             ]
+            img_b64 = base64.b64encode(jpg_bytes).decode("ascii")
             data = None
             last_err: Optional[Exception] = None
             for model_name in model_candidates:
+                gen_cfg: Dict = {"responseMimeType": "application/json", "temperature": 0.1}
+                if "2.5" in model_name:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                payload_bytes = json.dumps({
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
+                            ]
+                        }
+                    ],
+                    "generationConfig": gen_cfg,
+                }).encode("utf-8")
                 url = (
                     f"https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{model_name}:generateContent?key="
@@ -409,7 +413,7 @@ class VisualObjectIdentifier:
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 25.0)) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                     break
                 except Exception as req_err:
@@ -638,7 +642,7 @@ class VisualObjectIdentifier:
             return None
 
         match = (
-            self._query_gemini_vision(sheet_jpeg, frame_idx=0)
+            self._query_gemini_vision(sheet_jpeg, frame_idx=0, context_hint=hint_label)
             or self._query_google_vision_web_detection(sheet_jpeg, frame_idx=0)
         )
         if match is None:
@@ -702,6 +706,10 @@ class VisualObjectIdentifier:
         model_candidates = [
             m for m in (env_model, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite") if m
         ]
+        bg_ban_terms = (
+            "hand", "finger", "thumb", "wrist", "arm", "person", "human", "skin",
+            "table", "desk", "mat", "towel", "cloth", "fabric", "background", "surface", "floor", "wall",
+        )
 
         grouped: Dict[str, Dict] = {}
         from opsis.scene_object_registry import _semantic_object_family
@@ -719,29 +727,43 @@ class VisualObjectIdentifier:
             if not ok_enc:
                 continue
             jpg_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-            payload_bytes = json.dumps({
-                "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": jpg_b64}}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-            }).encode("utf-8")
 
             parsed_objs = []
+            last_err = None
             for model_name in model_candidates:
                 try:
+                    gen_cfg: Dict = {"responseMimeType": "application/json", "temperature": 0.1}
+                    if "2.5" in model_name:
+                        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                    payload_bytes = json.dumps({
+                        "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": jpg_b64}}]}],
+                        "generationConfig": gen_cfg,
+                    }).encode("utf-8")
                     url = (
                         f"https://generativelanguage.googleapis.com/v1beta/models/"
                         f"{model_name}:generateContent?key="
                         + urllib.parse.quote(self.gemini_api_key)
                     )
                     req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 15.0)) as resp:
+                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 30.0)) as resp:
                         body = json.loads(resp.read().decode("utf-8"))
-                    txt = body["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(txt)
+                    txt = (
+                        (body.get("candidates") or [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                    )
+                    m_json = re.search(r"(\{.*\}|\[.*\])", txt, flags=re.DOTALL)
+                    parsed = json.loads(m_json.group(0) if m_json else txt)
                     parsed_objs = parsed.get("objects") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                     if parsed_objs:
                         break
-                except Exception:
+                except Exception as req_err:
+                    last_err = req_err
                     continue
+            if not parsed_objs and last_err is not None:
+                err_msg = re.sub(r"key=[^&\s]+", "key=***", str(last_err))
+                print(f"  [!] Gemini Vision grounded discovery failed at frame {f_idx} ({type(last_err).__name__}: {err_msg[:160]})", flush=True)
 
             for item in (parsed_objs or []):
                 if not isinstance(item, dict):
@@ -750,12 +772,21 @@ class VisualObjectIdentifier:
                 bb_raw = item.get("box_2d")
                 if not name or not isinstance(bb_raw, list) or len(bb_raw) != 4:
                     continue
+                low_name = name.lower()
+                if any(re.search(rf"\b{re.escape(bt)}\b", low_name) for bt in bg_ban_terms):
+                    continue
                 ymin, xmin, ymax, xmax = [float(v) for v in bb_raw]
                 x0 = max(0, min(w - 1, int(round(xmin / 1000.0 * w))))
                 y0 = max(0, min(h - 1, int(round(ymin / 1000.0 * h))))
                 x1 = max(x0 + 16, min(w, int(round(xmax / 1000.0 * w))))
                 y1 = max(y0 + 16, min(h, int(round(ymax / 1000.0 * h))))
-                if (x1 - x0) < 20 or (y1 - y0) < 20:
+                bw, bh = (x1 - x0), (y1 - y0)
+                if bw < 20 or bh < 20:
+                    continue
+                # Reject full-frame or top-edge background strips (tablecloth/towel/desk)
+                if (bw * bh) > 0.88 * float(w * h):
+                    continue
+                if bw >= 0.82 * w and y0 <= int(0.02 * h) and y1 <= int(0.68 * h):
                     continue
 
                 crop_bgr = bgr[y0:y1, x0:x1]

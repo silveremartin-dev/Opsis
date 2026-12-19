@@ -54,6 +54,59 @@ app.mount("/data/processed", StaticFiles(directory=DATA_PROCESSED_DIR), name="pr
 app.mount("/data/models", StaticFiles(directory=DATA_MODELS_DIR), name="models")
 
 _TRAJ_META_CACHE: Dict[str, tuple] = {}
+_DISK_CACHE_PATH = os.path.join(DATA_PROCESSED_DIR, ".studio_meta_cache.json")
+_DISK_CACHE_LOADED = False
+
+
+def _load_disk_meta_cache() -> None:
+    global _DISK_CACHE_LOADED
+    if _DISK_CACHE_LOADED:
+        return
+    _DISK_CACHE_LOADED = True
+    try:
+        if os.path.isfile(_DISK_CACHE_PATH):
+            with open(_DISK_CACHE_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, list) and len(v) == 2 and isinstance(v[0], list) and len(v[0]) == 2:
+                        _TRAJ_META_CACHE[k] = ((int(v[0][0]), int(v[0][1])), v[1])
+    except Exception:
+        pass
+
+
+def _save_disk_meta_cache() -> None:
+    try:
+        payload = {k: [[sig[0], sig[1]], val] for k, (sig, val) in _TRAJ_META_CACHE.items()}
+        tmp_path = _DISK_CACHE_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp_path, _DISK_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _semantic_object_family_fast(label: str) -> str:
+    """Pure-Python semantic family normalizer (avoids importing heavy ML packages in the web server)."""
+    q = (label or "").lower().strip()
+    if any(w in q for w in ("box", "carton", "package", "packaging", "presentation box", "gift box")):
+        return "box_container"
+    if any(w in q for w in ("padlock", "loto", "shackle")):
+        return "padlock"
+    if any(w in q for w in ("cylinder", "lock core", "plug", "housing", "bible")):
+        return "lock_cylinder"
+    if any(w in q for w in ("swiss army", "pocket knife", "alox", "folding knife", "blade")):
+        return "pocket_knife"
+    if any(w in q for w in ("spray", "wd-40", "wd40", "aerosol", "can")):
+        return "spray_can"
+    if any(w in q for w in ("key", "pick", "tension", "wrench")):
+        return "key_or_pick"
+    if any(w in q for w in ("cube", "rubik", "speedcube")):
+        return "speedcube"
+    if any(w in q for w in ("controller", "dualsense", "gamepad")):
+        return "controller"
+    tokens = [t for t in q.replace("-", " ").split() if len(t) > 2]
+    return "_".join(tokens[:2]) if tokens else q
 
 
 def _deduplicate_scene_objects(raw_objs: List[Dict]) -> List[Dict]:
@@ -62,15 +115,13 @@ def _deduplicate_scene_objects(raw_objs: List[Dict]) -> List[Dict]:
     Florence-2/Gemini guesses for the same box or knife) while preserving the
     reconstructed 3D mesh (`obj_url`) and unioning appearance frame intervals.
     """
-    from opsis.scene_object_registry import _semantic_object_family
-
     merged: List[Dict] = []
     by_family: Dict[str, Dict] = {}
     for o in (raw_objs or []):
         if not isinstance(o, dict):
             continue
         name = str(o.get("name") or o.get("object_id") or "").strip()
-        fam = _semantic_object_family(name)
+        fam = _semantic_object_family_fast(name)
         has_mesh = bool(o.get("obj_url"))
         if fam in by_family:
             existing = by_family[fam]
@@ -103,10 +154,12 @@ def _deduplicate_scene_objects(raw_objs: List[Dict]) -> List[Dict]:
 
 
 def _get_traj_meta(traj_file: str) -> Optional[Dict]:
+    _load_disk_meta_cache()
     try:
         st = os.stat(traj_file)
         sig = (st.st_mtime_ns, st.st_size)
-        cached = _TRAJ_META_CACHE.get(traj_file)
+        cache_key = os.path.basename(traj_file)
+        cached = _TRAJ_META_CACHE.get(cache_key)
         if cached and cached[0] == sig:
             return cached[1]
         with open(traj_file, "r", encoding="utf-8") as f:
@@ -128,7 +181,8 @@ def _get_traj_meta(traj_file: str) -> Optional[Dict]:
                 for o in dedup_objs
             ],
         }
-        _TRAJ_META_CACHE[traj_file] = (sig, summary)
+        _TRAJ_META_CACHE[cache_key] = (sig, summary)
+        _save_disk_meta_cache()
         return summary
     except Exception:
         return None

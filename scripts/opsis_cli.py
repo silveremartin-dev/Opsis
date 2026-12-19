@@ -508,11 +508,41 @@ def extract_objects_from_shot(
     }
 
 
+_YT_OEMBED_TITLE_CACHE: Dict[str, str] = {}
+
+
+def _fetch_youtube_oembed_title(vid_id: str) -> str:
+    """Fetches the public YouTube video title via YouTube's free oEmbed API (cached)."""
+    if not vid_id or len(vid_id) < 8:
+        return ""
+    if vid_id in _YT_OEMBED_TITLE_CACHE:
+        return _YT_OEMBED_TITLE_CACHE[vid_id]
+    title = ""
+    try:
+        import urllib.parse
+        import urllib.request
+        oembed_url = (
+            "https://www.youtube.com/oembed?url="
+            + urllib.parse.quote(f"https://www.youtube.com/watch?v={vid_id}", safe="")
+            + "&format=json"
+        )
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "OpsisVideoContext/1.0"})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        t = str(data.get("title") or "").strip()
+        auth = str(data.get("author_name") or "").strip()
+        title = f"{t} ({auth})" if (t and auth) else t
+    except Exception:
+        title = ""
+    _YT_OEMBED_TITLE_CACHE[vid_id] = title
+    return title
+
+
 def _resolve_video_title_context(clip_id: str) -> str:
     """
-    Recovers human-readable video title / product context from `data/youtube_curated_sources.json`
-    or `data/clips/<clip_id>.json` so Gemini Vision receives the same source-video context
-    a human sees (e.g. 'Victorinox Swiss Army Knife', 'American Lock 1100 Padlock').
+    Recovers human-readable video title / product context from `data/youtube_curated_sources.json`,
+    `data/clips/<clip_id>.json`, or YouTube's public oEmbed API so Gemini Vision receives
+    the same source-video context a human sees (e.g. 'Victorinox Swiss Army Knife').
     """
     vid_id = ""
     if clip_id.startswith("yt_") and "_shot" in clip_id:
@@ -534,6 +564,10 @@ def _resolve_video_title_context(clip_id: str) -> str:
                         return ctx
         except Exception:
             pass
+    if vid_id:
+        oembed_title = _fetch_youtube_oembed_title(vid_id)
+        if oembed_title:
+            return oembed_title
     meta_p = os.path.join(CLIPS_DIR, f"{clip_id}.json")
     if os.path.isfile(meta_p):
         try:
@@ -547,6 +581,71 @@ def _resolve_video_title_context(clip_id: str) -> str:
     return ""
 
 
+def _filter_spurious_grounded_objects(
+    raw_objs: List[Dict],
+    w: int,
+    h: int,
+    has_hands: bool,
+) -> List[Dict]:
+    """
+    Geometric & semantic hygiene filter applied to BOTH Gemini Vision and Florence-2
+    detections before SAM-2/Hunyuan3D:
+      1. Drops full-frame (>88%) or top-edge background strips (towels/tablecloths).
+      2. Drops wrist/hand-dominated crops (>58% skin pixels when `has_hands=True`).
+      3. Drops nested sub-box fragments (>=72% contained inside a larger non-distinct box).
+    """
+    kept: List[Dict] = []
+    img_area = max(1.0, float(w * h))
+    for fo in (raw_objs or []):
+        bb = fo.get("best_bbox")
+        if not bb or len(bb) != 4:
+            continue
+        x0, y0, x1, y1 = [float(v) for v in bb]
+        bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        area_frac = (bw * bh) / img_area
+        if area_frac > 0.88:
+            continue
+        if bw >= 0.82 * w and y0 <= 0.02 * h and y1 <= 0.68 * h:
+            continue
+        # Reject skin/wrist-dominated false positives when hands are present
+        if has_hands and fo.get("crop_jpeg"):
+            try:
+                bgr_c = cv2.imdecode(np.frombuffer(fo["crop_jpeg"], dtype=np.uint8), cv2.IMREAD_COLOR)
+                if bgr_c is not None and bgr_c.size > 0:
+                    hm, _ = compute_semantic_hand_mask(bgr_c, has_hands=True)
+                    if float(np.mean(hm > 0)) > 0.58:
+                        continue
+            except Exception:
+                pass
+        kept.append(fo)
+
+    # Suppress nested sub-box fragments (>= 72% contained inside a larger box of the same/generic type)
+    final: List[Dict] = []
+    distinct_tool_terms = ("knife", "key", "blade", "cylinder", "wrench", "screwdriver", "gear", "pick", "coin", "pen")
+    for i, a in enumerate(kept):
+        ax0, ay0, ax1, ay1 = [float(v) for v in a["best_bbox"]]
+        area_a = max(1.0, (ax1 - ax0) * (ay1 - ay0))
+        lbl_a = str(a.get("label") or "").lower()
+        is_distinct_small = any(t in lbl_a for t in distinct_tool_terms)
+        nested_dup = False
+        for j, b in enumerate(kept):
+            if i == j:
+                continue
+            bx0, by0, bx1, by1 = [float(v) for v in b["best_bbox"]]
+            area_b = max(1.0, (bx1 - bx0) * (by1 - by0))
+            if area_b <= area_a * 1.15:
+                continue
+            ix0, iy0 = max(ax0, bx0), max(ay0, by0)
+            ix1, iy1 = min(ax1, bx1), min(ay1, by1)
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            if (inter / area_a) >= 0.72 and not is_distinct_small:
+                nested_dup = True
+                break
+        if not nested_dup:
+            final.append(a)
+    return final or kept[:1]
+
+
 def _convert_grounded_dicts_to_tracks(
     raw_objs: List[Dict],
     w: int,
@@ -556,6 +655,7 @@ def _convert_grounded_dicts_to_tracks(
     max_objects: int = 6,
 ) -> List[ObjectTrack]:
     """Converts Gemini-grounded or Florence-2 object dicts into canonical `ObjectTrack` instances."""
+    raw_objs = _filter_spurious_grounded_objects(raw_objs, w, h, has_hands=has_hands)
     tracks: List[ObjectTrack] = []
     for idx_f, fo in enumerate(raw_objs[:max_objects]):
         bb = fo.get("best_bbox") or [0, 0, w, h]
@@ -802,7 +902,7 @@ def process_video_shots(
         )
         states.append({
             "mp4": mp4, "clip_id": clip_id, "fp": fp, "w": w, "h": h, "fps": fps,
-            "n_frames": n_frames, "dur_sec": dur_sec,
+            "n_frames": n_frames, "dur_sec": dur_sec, "video_ctx": video_ctx,
             "fx": fx, "fy": fy, "cx": cx, "cy": cy, "z_ref_mm": 750.0,
             "per_obj_depths": {}, "tracks": tracks, "discovery_backend": discovery_backend,
             "seg_backend": "passthrough", "track_mv_geom": {}, "primary_mv_geom_obj": None,
@@ -882,12 +982,13 @@ def process_video_shots(
                     v_dims = list(tr.vlm_dims_mm)
                     v_mass = tr.vlm_mass_g
                 else:
+                    ctx_hint = st.get("video_ctx") or tr.label or cid
                     v_res = (
-                        identifier.identify_from_multiview_crops(crops, hint_label=tr.label, allow_web_lookup=True)
+                        identifier.identify_from_multiview_crops(crops, hint_label=ctx_hint, allow_web_lookup=True)
                         if crops else None
                     )
                     if v_res is None and idx_t == 0:
-                        v_res = identifier.identify_and_ground(video_path=st["mp4"], hint_label=tr.label or cid, allow_web_lookup=True)
+                        v_res = identifier.identify_and_ground(video_path=st["mp4"], hint_label=ctx_hint, allow_web_lookup=True)
                     vm_i = (v_res or {}).get("visual_match") or {}
                     v_name = vm_i.get("identified_name") if vm_i.get("provider") not in (None, "catalog_fallback") else (tr.label or cid)
                     if str(v_name).strip().lower() in ("unknown object", "unknown", "none", ""):
@@ -895,12 +996,10 @@ def process_video_shots(
                     v_dims = vm_i.get("estimated_dims_mm")
                     v_mass = vm_i.get("estimated_mass_g")
                 spec_i = resolver.resolve(v_name, visual_dims_mm=v_dims)
-                dims_i = (
-                    list(v_dims)
-                    if (v_dims and len(v_dims) == 3 and ("vlm_dims" in spec_i.source or spec_i.source == "volumetric_density_estimate"))
-                    else list(spec_i.dims_mm)
-                )
-                mass_i = float(v_mass) if (v_mass and ("vlm_dims" in spec_i.source or spec_i.source == "volumetric_density_estimate")) else float(spec_i.mass_g)
+                use_vlm_dims = bool(v_dims and len(v_dims) == 3 and ("vlm_dims" in spec_i.source or spec_i.source == "volumetric_density_estimate"))
+                dims_i = list(v_dims) if use_vlm_dims else list(spec_i.dims_mm)
+                mass_i = float(v_mass) if (v_mass and use_vlm_dims) else float(spec_i.mass_g)
+                scale_src_i = f"gemini_vlm_dims+{spec_i.source}" if use_vlm_dims else spec_i.source
 
                 fam = _semantic_object_family(v_name)
                 if fam in seen_fams:
@@ -917,7 +1016,8 @@ def process_video_shots(
                 item = {
                     "track": tr, "crops": crops, "vm": vm_i, "spec": spec_i,
                     "name": v_name, "dims": dims_i, "mass_g": mass_i,
-                    "scale_source": spec_i.source,
+                    "scale_source": scale_src_i,
+                    "vlm_confidence": float(vm_i.get("confidence", 0.75)) if isinstance(vm_i, dict) else 0.70,
                     "color_hex": palette[len(dedup_items) % len(palette)],
                     "obj_url": "", "mesh_solver": "None (CPU discovery)",
                     "collision_obj_path": None,
@@ -927,7 +1027,7 @@ def process_video_shots(
 
             # Fallback if clip had 0 tracks
             if not dedup_items:
-                v_res = identifier.identify_and_ground(video_path=st["mp4"], hint_label=cid, allow_web_lookup=True)
+                v_res = identifier.identify_and_ground(video_path=st["mp4"], hint_label=st.get("video_ctx") or cid, allow_web_lookup=True)
                 vm0 = (v_res or {}).get("visual_match") or {}
                 spec0 = resolver.resolve(vm0.get("identified_name") or cid, visual_dims_mm=vm0.get("estimated_dims_mm"))
                 st.update({
@@ -939,28 +1039,18 @@ def process_video_shots(
                 })
                 continue
 
-            # Hand-Ruler sanity check on primary object + Global Relative Metric Scale Graph across ALL objects
-            if has_hands:
-                p0 = dedup_items[0]
-                z_p0 = st["per_obj_depths"].get(p0["track"].track_id, st["z_ref_mm"] * 0.68)
-                pseudo_hand = [[[0.0, 0.0, z_p0] for _ in range(21)] for _ in range(st["n_frames"])]
-                p0["dims"], s_info = arbitrate_metric_object_dims(
-                    track=p0["track"], rh_3d=pseudo_hand, lh_3d=None,
-                    fx=st["fx"], fy=st["fy"], img_w=st["w"], img_h=st["h"],
-                    vlm_or_catalog_dims_mm=p0["dims"],
-                )
-                p0["scale_source"] = str(s_info.get("source", p0["scale_source"]))
-
+            # Global Relative Metric Scale Graph across ALL objects (never override VLM/Web product dims with a synthetic pseudo-hand)
             scale_nodes: List[ScaleNodeInput] = []
             for idx_d, it in enumerate(dedup_items):
                 tr = it["track"]
                 bboxes_by_frame = {obs.frame_idx: obs.bbox_norm for obs in (tr.observations or [])}
                 mv_ar = (st["track_mv_geom"].get(tr.track_id) or {}).get("estimated_aspect_ratios")
+                prior_conf = max(0.85 if idx_d == 0 else 0.75, float(it.get("vlm_confidence", 0.75)))
                 scale_nodes.append(ScaleNodeInput(
                     object_id=tr.track_id,
                     prior_dims_mm=it["dims"],
                     prior_source=it["scale_source"],
-                    prior_confidence=0.95 if idx_d == 0 else 0.70,
+                    prior_confidence=prior_conf,
                     frame_bboxes_norm=bboxes_by_frame,
                     median_depth_mm=st["per_obj_depths"].get(tr.track_id),
                     multiview_aspect_ratios=mv_ar,

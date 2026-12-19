@@ -883,8 +883,9 @@
     }
 
     async function loadClips() {
-      clipsCatalog = await (await fetch('/api/clips')).json();
-      rejectedClips = await (await fetch('/api/clips/rejected')).json();
+      const [cRes, rRes] = await Promise.all([fetch('/api/clips'), fetch('/api/clips/rejected')]);
+      clipsCatalog = await cRes.json();
+      rejectedClips = await rRes.json();
       clipSelect.innerHTML = '';
       clipsCatalog.forEach(c => {
         const o = document.createElement('option'); o.value = c.id; o.textContent = c.title; clipSelect.appendChild(o);

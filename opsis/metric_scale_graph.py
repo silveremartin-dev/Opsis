@@ -52,13 +52,13 @@ def prior_weight_from_source(source: str, confidence: float = 0.7) -> float:
     if "hand_ruler" in s:
         base = 1.0
     elif "web" in s or "catalog" in s or "verified" in s:
-        base = 0.90
-    elif "depth_pro" in s:
-        base = 0.80
+        base = 0.95
     elif "vlm" in s or "gemini" in s:
-        base = 0.45
+        base = 0.85
+    elif "depth_pro" in s:
+        base = 0.70
     else:
-        base = 0.12
+        base = 0.15
     return max(0.05, base * float(np.clip(confidence, 0.1, 1.0)))
 
 
@@ -104,7 +104,7 @@ def solve_scene_relative_scales(
             if px_vals:
                 px_med = float(np.median(px_vals))
                 s_opt = float(np.clip(px_med * z_mm / float(fx), 10.0, 800.0))
-                w_opt = 0.70 if node.median_depth_mm else 0.25
+                w_opt = 0.35 if node.median_depth_mm else 0.15
                 rows_A.append(e.copy())
                 rows_b.append(math.log(s_opt))
                 rows_w.append(w_opt)
@@ -157,6 +157,11 @@ def solve_scene_relative_scales(
         old_max = max(dims)
         new_max = float(np.clip(math.exp(float(x_sol[i])), 8.0, 1200.0))
         scale_factor = new_max / max(old_max, 1e-3)
+        # Guard high-confidence VLM/web/catalog product priors against wild close-up optical distortion
+        src_l = (node.prior_source or "").lower()
+        if node.prior_confidence >= 0.80 and any(k in src_l for k in ("vlm", "gemini", "web", "catalog", "verified")):
+            scale_factor = float(np.clip(scale_factor, 0.70, 1.45))
+            new_max = old_max * scale_factor
 
         # Blend multi-view aspect ratios if available and well-conditioned
         if node.multiview_aspect_ratios and len(node.multiview_aspect_ratios) == 3:
