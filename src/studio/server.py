@@ -154,20 +154,36 @@ def load_clips(include_rejected: bool = False) -> List[Dict]:
         tdata = _get_traj_meta(traj_file) or {}
         in_val = meta.get("input_validation") or tdata.get("input_validation")
         out_val = meta.get("yield_audit") or tdata.get("yield_audit")
+        scene_objs = tdata.get("scene_objects") or []
+        wp_name = tdata.get("workpiece_name") or meta.get("workpiece", clip_id)
+        # Prefer trajectory's own obj_url / scene_objects obj_url so stale disk meshes don't mask failed runs
+        has_traj_mesh = any(bool(o.get("obj_url")) for o in scene_objs)
         wp_obj = f"{clip_id}_workpiece.obj"
-        obj_url = f"/data/models/{wp_obj}" if os.path.isfile(os.path.join(DATA_MODELS_DIR, wp_obj)) else meta.get("obj_url", "")
-        # Opsis is object-centric (supports hand-free and hand videos): do NOT quarantine
-        # clips solely because of Praxis hand-presence input gates when 3D objects exist.
-        is_rejected = bool(
-            isinstance(out_val, dict)
-            and out_val.get("status") == "REJECTED"
-            and not obj_url
-        )
+        disk_obj = f"/data/models/{wp_obj}" if os.path.isfile(os.path.join(DATA_MODELS_DIR, wp_obj)) else ""
+        obj_url = meta.get("obj_url") or (disk_obj if (has_traj_mesh or not scene_objs) else "")
+
+        # Opsis 3D Auto-QA Quarantine rules with explicit human-readable reasons
+        quarantine_reasons: List[str] = []
+        if not obj_url and not has_traj_mesh:
+            quarantine_reasons.append("No 3D object mesh reconstructed for this scene.")
+        if str(wp_name or "").strip().lower() in ("unknown object", "unknown", "none", ""):
+            quarantine_reasons.append("Primary object could not be identified (VLM returned 'unknown object').")
+        if isinstance(out_val, dict):
+            qa_status = str(out_val.get("status", "")).upper()
+            qa_score = out_val.get("filter_score")
+            if qa_status == "REJECTED":
+                quarantine_reasons.append(f"3D Auto-QA rejected (score={qa_score}).")
+            elif qa_status == "REVIEW" and isinstance(qa_score, (int, float)) and float(qa_score) < 0.50:
+                quarantine_reasons.append(f"Low 3D Auto-QA quality score ({float(qa_score):.2f} < 0.50).")
+            for rr in (out_val.get("rejection_reasons") or []):
+                if str(rr) not in quarantine_reasons:
+                    quarantine_reasons.append(str(rr))
+
+        is_rejected = len(quarantine_reasons) > 0
         if not include_rejected and is_rejected:
             continue
         dur_sec = float(meta.get("duration_sec", 10.0))
         fps_val = float(meta.get("fps", 30.0))
-        wp_name = tdata.get("workpiece_name") or meta.get("workpiece", clip_id)
         shot_lbl = clip_id.split("_shot")[-1].split("_")[0] if "_shot" in clip_id else "1"
         src_url = meta.get("source_url", "")
         if not src_url and clip_id.startswith("yt_") and "_shot" in clip_id:
@@ -190,11 +206,12 @@ def load_clips(include_rejected: bool = False) -> List[Dict]:
             "camera_intrinsics": tdata.get("camera_intrinsics"),
             "camera_three": tdata.get("camera_three"),
             "quality_gate_status": "REJECTED" if is_rejected else "CERTIFIED",
+            "quarantine_reasons": quarantine_reasons,
             "input_validation": in_val,
             "output_validation": out_val,
             "visual_object_id": tdata.get("visual_object_id"),
             "physical_spec": tdata.get("physical_spec"),
-            "scene_objects": tdata.get("scene_objects") or [],
+            "scene_objects": scene_objs,
         })
     return clips
 

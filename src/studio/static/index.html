@@ -195,6 +195,14 @@
 
       <!-- Tab 2: Scene Info (Camera Intrinsics, Depth Cues & Hands Detection) -->
       <div id="panelLeftScene" class="tab-panel" style="display:none;">
+        <div class="card" id="sceneQualityCard" style="border-color:#065f46;">
+          <div class="card-title">
+            <span>Quality Gate &amp; Quarantine</span>
+            <span id="lblSceneQualityBadge" style="font-size:9px; padding:2px 6px; border-radius:4px; background:#064e3b; color:#6ee7b7;">CERTIFIED</span>
+          </div>
+          <div id="sceneQuarantineReasons" style="font-size:10px; font-family:monospace; color:#94a3b8; line-height:1.45;">All 3D object quality checks passed.</div>
+        </div>
+
         <div class="card">
           <div class="card-title"><span>Scene &amp; Video Metadata</span></div>
           <div class="meta-row"><span>Source Video:</span><span id="lblParentVideo" class="meta-val">—</span></div>
@@ -785,6 +793,33 @@
           document.getElementById('lblResolution').textContent = `${videoPlayer.videoWidth} × ${videoPlayer.videoHeight} (${ar}:1)`;
         }
       };
+      // Populate Quality Gate & Quarantine status + reasons inside Scene Info
+      const qCard = document.getElementById('sceneQualityCard');
+      const qBadge = document.getElementById('lblSceneQualityBadge');
+      const qReasonsEl = document.getElementById('sceneQuarantineReasons');
+      const qReasons = Array.isArray(c.quarantine_reasons) ? c.quarantine_reasons : [];
+      const isQuarantined = (c.quality_gate_status === 'REJECTED' || qReasons.length > 0);
+      if (qCard && qBadge && qReasonsEl) {
+        if (isQuarantined) {
+          qCard.style.borderColor = '#991b1b';
+          qCard.style.background = '#14080b';
+          qBadge.textContent = 'QUARANTINED';
+          qBadge.style.background = '#991b1b';
+          qBadge.style.color = '#fecaca';
+          qReasonsEl.style.color = '#fca5a5';
+          qReasonsEl.innerHTML = qReasons.map(r => `<div>• ${r}</div>`).join('') || 'Rejected by 3D Auto-QA quality gate.';
+        } else {
+          qCard.style.borderColor = '#065f46';
+          qCard.style.background = '#0f172a';
+          qBadge.textContent = 'CERTIFIED';
+          qBadge.style.background = '#064e3b';
+          qBadge.style.color = '#6ee7b7';
+          qReasonsEl.style.color = '#94a3b8';
+          const qaScore = c.output_validation && c.output_validation.filter_score !== undefined ? ` (3D QA score: ${c.output_validation.filter_score})` : '';
+          qReasonsEl.textContent = `Passed Opsis 3D quality gate${qaScore}.`;
+        }
+      }
+
       selectedObjectIdx = -1;
       document.getElementById('btnExportZip').href = `/api/clip/${cid}/export-zip`;
       const yt = document.getElementById('headerYoutubeLink');
@@ -860,7 +895,8 @@
       const qList = document.getElementById('quarantineList'); qList.innerHTML = '';
       rejectedClips.forEach(c => {
         const d = document.createElement('div'); d.className = 'quarantine-card';
-        d.innerHTML = `<div style="font-size:11px; font-weight:700; color:#f8fafc;">${c.title}</div><div style="font-size:9.5px; color:#fca5a5; font-family:monospace;">${c.id}</div>`;
+        const firstReason = (Array.isArray(c.quarantine_reasons) && c.quarantine_reasons.length) ? c.quarantine_reasons[0] : 'Failed 3D quality gate';
+        d.innerHTML = `<div style="font-size:11px; font-weight:700; color:#f8fafc;">${c.title}</div><div style="font-size:9.5px; color:#fca5a5; font-family:monospace;">${firstReason}</div><div style="font-size:8.5px; color:#64748b; font-family:monospace;">${c.id}</div>`;
         d.onclick = () => { selectClip(c.id); document.getElementById('quarantineDropdownMenu').style.display = 'none'; };
         qList.appendChild(d);
       });
