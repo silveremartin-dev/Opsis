@@ -715,19 +715,14 @@ def process_video_shots(
                 print(f"  [!] 3D reconstruction failed for {st['clip_id']}: {e}", flush=True)
         unload_3d_plugins()
 
-    # ── PASS 7 (GPU Model 5 — Florence-2 Multi-Object Registry, loaded ONCE) ──
-    print(f"[BATCH PASS 7/8] Multi-Object Scene Registry across {len(states)} clip(s)...", flush=True)
+    # ── PASS 7 (GPU Model 5 — Florence-2 Multi-Object Registry, loaded ONCE, zero 3D co-residency) ──
+    print(f"[BATCH PASS 7/8] Multi-Object Scene Registry (Florence-2) across {len(states)} clip(s)...", flush=True)
     registry_builder = DynamicSceneObjectRegistry(allow_web_lookup=True)
-    shot_tracks: List[Dict] = []
-    results: List[Dict] = []
     for st in states:
         cid = st["clip_id"]
-        fps, n_frames, w, h = st["fps"], st["n_frames"], st["w"], st["h"]
-        fx, fy, cx, cy, z_ref_mm = st["fx"], st["fy"], st["cx"], st["cy"], st["z_ref_mm"]
-        primary_tr = st["primary_tr"]
+        fps, n_frames = st["fps"], st["n_frames"]
         spec, dims, mass_g, vm = st["spec"], st["dims"], st["mass_g"], st["vm"]
-
-        registry_records = registry_builder.build_registry(
+        st["registry_records"] = registry_builder.build_registry(
             video_path=st["mp4"], fps=fps, n_frames=n_frames,
             primary_name=spec.name, primary_dims_mm=dims, primary_mass_g=mass_g,
             primary_material=spec.material, primary_obj_url=st["obj_url_out"] or None,
@@ -738,9 +733,43 @@ def process_video_shots(
             grasp_summary={"primary_holder": "RH" if has_hands else "TABLETOP"},
             visual_match=vm if vm else None,
             clip_id=cid, models_dir=MODELS_DIR,
-            reconstruct_secondary_3d=bool(use_gpu),
+            reconstruct_secondary_3d=False,  # Strictly decoupled so Florence-2 & Hunyuan3D NEVER share RAM!
             object_3d_plugin=object_3d_plugin,
         )
+    if use_gpu:
+        unload_florence2()
+
+    # Optional secondary 3D reconstruction in its own isolated pass (ONLY when not reusing cached meshes)
+    if use_gpu and not reuse_3d_meshes:
+        from opsis.sam2_object_reconstructor import reconstruct_secondary_object_sam2
+        for st in states:
+            cid = st["clip_id"]
+            for idx_r, r in enumerate(st.get("registry_records") or []):
+                if idx_r == 0 or r.obj_url or not r.best_bbox or r.held_by not in ("LH", "RH"):
+                    continue
+                sec_obj_path = os.path.join(MODELS_DIR, f"{cid}_obj{idx_r}.obj")
+                built = reconstruct_secondary_object_sam2(
+                    video_path=st["mp4"],
+                    bbox_xyxy=r.best_bbox,
+                    best_frame_idx=int(r.best_frame_idx),
+                    dims_mm=list(r.dims_mm),
+                    out_obj_path=sec_obj_path,
+                    object_name=r.name,
+                    object_3d_plugin=object_3d_plugin,
+                )
+                if built and os.path.isfile(built):
+                    r.obj_url = f"/data/models/{cid}_obj{idx_r}.obj"
+        unload_3d_plugins()
+
+    shot_tracks: List[Dict] = []
+    results: List[Dict] = []
+    for st in states:
+        cid = st["clip_id"]
+        fps, n_frames, w, h = st["fps"], st["n_frames"], st["w"], st["h"]
+        fx, fy, cx, cy, z_ref_mm = st["fx"], st["fy"], st["cx"], st["cy"], st["z_ref_mm"]
+        primary_tr = st["primary_tr"]
+        spec, dims, mass_g, vm = st["spec"], st["dims"], st["mass_g"], st["vm"]
+        registry_records = st.get("registry_records") or []
         scene_objects_full = []
         for idx_r, r in enumerate(registry_records):
             d = r.to_full_dict()

@@ -102,6 +102,8 @@ class SceneObjectRecord:
     color_hex: str = "#38bdf8"
     intervals: List[Dict] = field(default_factory=list)  # Multiple [{t_in, t_out, frame_in, frame_out}, ...]
     multi_angle_count: int = 1
+    best_bbox: Optional[List[int]] = None
+    best_frame_idx: int = 0
     trajectory_6dof: List[Dict] = field(default_factory=list)
 
     def to_metadata_dict(self) -> Dict:
@@ -317,7 +319,9 @@ class DynamicSceneObjectRegistry:
                     and models_dir
                     and fo.get("best_bbox")
                 ):
+                    from opsis.florence2_detector import unload_florence2
                     from opsis.sam2_object_reconstructor import reconstruct_secondary_object_sam2
+                    unload_florence2()
                     sec_obj_path = os.path.join(models_dir, f"{clip_id}_obj{obj_idx}.obj")
                     built = reconstruct_secondary_object_sam2(
                         video_path=video_path,
@@ -352,6 +356,8 @@ class DynamicSceneObjectRegistry:
                     color_hex=palette[idx_f % len(palette)],
                     intervals=fo.get("intervals") or [{"t_in": round(f_start / max(fps, 1.0), 2), "t_out": round(f_end / max(fps, 1.0), 2), "frame_in": f_start, "frame_out": f_end}],
                     multi_angle_count=len(fo.get("multi_angle_crops") or [1]),
+                    best_bbox=list(fo["best_bbox"]) if fo.get("best_bbox") else None,
+                    best_frame_idx=int(fo.get("best_frame_idx", f_start)),
                     trajectory_6dof=(
                         self._build_hand_coupled_trajectory(h_track, f_start, f_end, list(final_dims))
                         if h_track else []

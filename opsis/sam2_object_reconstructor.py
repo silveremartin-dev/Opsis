@@ -583,15 +583,20 @@ def reconstruct_secondary_object_sam2(
         if (x1 - x0) < 16 or (y1 - y0) < 16:
             return None
 
-        # Segment clean object mask on the keyframe using SAM 2 (or GrabCut fallback)
+        # Segment clean object mask on the keyframe using SAM 2, then IMMEDIATELY unload SAM 2 before Hunyuan3D
         mask_bin = None
         try:
+            import gc
             from ultralytics import SAM
             sam_model = SAM("sam2.1_b.pt")
             res = sam_model.predict(bgr, bboxes=[[x0, y0, x1, y1]], verbose=False)
             if res and res[0].masks is not None and len(res[0].masks.data) > 0:
                 m_arr = res[0].masks.data[0].cpu().numpy().astype(np.float32)
                 mask_bin = (cv2.resize(m_arr, (w, h)) > 0.5).astype(np.uint8)
+            del sam_model, res
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         except Exception:
             mask_bin = None
 
