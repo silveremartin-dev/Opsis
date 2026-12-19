@@ -92,7 +92,7 @@ def assemble_cad_parts_to_obj(
     parts: Sequence[Dict],
     target_dims_mm: Sequence[float],
     out_obj_path: str,
-    max_faces: int = 8000,
+    max_faces: int = 16000,
 ) -> Optional[str]:
     """
     Assembles a list of JSON CAD part specifications into a clean, centered,
@@ -191,7 +191,7 @@ def generate_3d_cad_with_gemini(
     out_obj_path: str,
     crops_rgba: Optional[Sequence[np.ndarray]] = None,
     gemini_api_key: Optional[str] = None,
-    max_faces: int = 8000,
+    max_faces: int = 16000,
     timeout_sec: float = 25.0,
 ) -> Optional[str]:
     """

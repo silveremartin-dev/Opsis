@@ -486,7 +486,7 @@ def reconstruct_object_3d_multiview(
             target_dims_mm=target_dims_mm,
             out_obj_path=out_obj_path,
             crops_rgba=valid,
-            max_faces=8000,
+            max_faces=16000,
         )
         if g_res is not None:
             return g_res, "level2_gemini3d_cad"
@@ -519,7 +519,7 @@ def reconstruct_object_3d_multiview(
                 target_dims_mm=target_dims_mm,
                 out_obj_path=out_obj_path,
                 crops_rgba=valid,
-                max_faces=8000,
+                max_faces=16000,
             )
             if g_res is not None:
                 return g_res, "level2_gemini3d_cad_fallback"
