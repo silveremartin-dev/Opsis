@@ -91,3 +91,14 @@ def test_staged_batch_gpu_unload_hooks_callable():
         unload_dinov2,
     ):
         fn()
+
+
+def test_opsis_fingerprint_is_deterministic_and_sensitive_to_flags():
+    from scripts.opsis_cli import compute_opsis_fingerprint
+
+    fp1 = compute_opsis_fingerprint(has_hands=True, use_gpu=True, object_3d_plugin="hunyuan3d")
+    fp2 = compute_opsis_fingerprint(has_hands=True, use_gpu=True, object_3d_plugin="hunyuan3d")
+    fp3 = compute_opsis_fingerprint(has_hands=False, use_gpu=True, object_3d_plugin="hunyuan3d")
+    assert len(fp1) == 16
+    assert fp1 == fp2
+    assert fp1 != fp3

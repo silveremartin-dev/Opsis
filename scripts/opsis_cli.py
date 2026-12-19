@@ -73,6 +73,125 @@ PROCESSED_DIR = os.path.join(REPO_ROOT, "data", "processed")
 MODELS_DIR = os.path.join(REPO_ROOT, "data", "models")
 
 
+def compute_opsis_fingerprint(
+    has_hands: bool = True,
+    use_gpu: bool = False,
+    object_3d_plugin: str = "hunyuan3d",
+    mp4_path: str = "",
+) -> str:
+    """
+    Computes a deterministic SHA-256 fingerprint across core Opsis pipeline modules,
+    active CLI flags, and source MP4 identity. Any code/flag/video edit marks cached
+    clips dirty automatically.
+    """
+    import hashlib
+
+    tracked = [
+        "opsis/object_solver.py",
+        "opsis/segmentation_backends.py",
+        "opsis/multiview_geometry.py",
+        "opsis/metric_scale_graph.py",
+        "opsis/visual_object_identifier.py",
+        "opsis/web_physical_grounding.py",
+        "opsis/florence2_detector.py",
+        "opsis/scene_object_registry.py",
+        "opsis/grounded_sam2_detector.py",
+        "opsis/object_3d_plugins.py",
+        "opsis/object_mesh_3d_gen.py",
+        "opsis/visual_reid.py",
+        "opsis/mesh_qa.py",
+        "scripts/opsis_cli.py",
+    ]
+    h = hashlib.sha256()
+    for rel in tracked:
+        p = os.path.join(REPO_ROOT, rel)
+        if os.path.isfile(p):
+            h.update(rel.encode("utf-8"))
+            with open(p, "rb") as f:
+                h.update(f.read().replace(b"\r\n", b"\n"))
+    h.update(f"|hands={int(has_hands)}|gpu={int(use_gpu)}|3d={object_3d_plugin}".encode("utf-8"))
+    if mp4_path and os.path.isfile(mp4_path):
+        st = os.stat(mp4_path)
+        h.update(f"|size={st.st_size}".encode("utf-8"))
+        with open(mp4_path, "rb") as mf:
+            h.update(mf.read(65536))
+    return h.hexdigest()[:16]
+
+
+def _restore_opsis_clip_cache(clip_id: str, expected_fp: str, cache_dir: str) -> Optional[Dict]:
+    """Restores a clean (non-dirty) clip from `cache_dir/<clip_id>/` into local `data/`."""
+    import shutil
+
+    if not cache_dir:
+        return None
+    cdir = os.path.join(cache_dir, clip_id)
+    man_p = os.path.join(cdir, "cache_manifest.json")
+    traj_src = os.path.join(cdir, f"{clip_id}_trajectory.json")
+    meta_src = os.path.join(cdir, f"{clip_id}.json")
+    if not (os.path.isfile(man_p) and os.path.isfile(traj_src) and os.path.isfile(meta_src)):
+        return None
+    try:
+        with open(man_p, "r", encoding="utf-8") as mf:
+            m = json.load(mf)
+        if m.get("pipeline_fingerprint") != expected_fp or m.get("dirty", True):
+            return None
+        shutil.copy2(traj_src, os.path.join(PROCESSED_DIR, f"{clip_id}_trajectory.json"))
+        shutil.copy2(meta_src, os.path.join(CLIPS_DIR, f"{clip_id}.json"))
+        for fp in glob.glob(os.path.join(cdir, f"{clip_id}_workpiece*")) + glob.glob(os.path.join(cdir, f"{clip_id}_obj*")):
+            shutil.copy2(fp, os.path.join(MODELS_DIR, os.path.basename(fp)))
+        return m
+    except Exception:
+        return None
+
+
+def _save_opsis_clip_cache(clip_id: str, fp: str, cache_dir: str, summary: Dict) -> None:
+    """Persists a completed clip's trajectory, metadata, and 3D meshes to `cache_dir/<clip_id>/`."""
+    import shutil
+
+    if not cache_dir:
+        return
+    try:
+        cdir = os.path.join(cache_dir, clip_id)
+        os.makedirs(cdir, exist_ok=True)
+        for src in (
+            os.path.join(PROCESSED_DIR, f"{clip_id}_trajectory.json"),
+            os.path.join(CLIPS_DIR, f"{clip_id}.json"),
+        ):
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(cdir, os.path.basename(src)))
+        for fp_m in glob.glob(os.path.join(MODELS_DIR, f"{clip_id}_workpiece*")) + glob.glob(os.path.join(MODELS_DIR, f"{clip_id}_obj*")):
+            if os.path.isfile(fp_m):
+                shutil.copy2(fp_m, os.path.join(cdir, os.path.basename(fp_m)))
+        man = dict(summary)
+        man["pipeline_fingerprint"] = fp
+        man["dirty"] = False
+        with open(os.path.join(cdir, "cache_manifest.json"), "w", encoding="utf-8") as mf:
+            json.dump(man, mf, indent=2)
+    except Exception:
+        pass
+
+
+def _restore_cached_3d_mesh(clip_id: str, cache_dir: str) -> Optional[str]:
+    """Copies previously generated `<clip_id>_workpiece.*` meshes from cache (used by `--reuse-3d-meshes`)."""
+    import shutil
+
+    out_obj = os.path.join(MODELS_DIR, f"{clip_id}_workpiece.obj")
+    if os.path.isfile(out_obj):
+        return out_obj
+    if not cache_dir:
+        return None
+    cdir = os.path.join(cache_dir, clip_id)
+    cached_obj = os.path.join(cdir, f"{clip_id}_workpiece.obj")
+    if not os.path.isfile(cached_obj):
+        return None
+    try:
+        for fp_m in glob.glob(os.path.join(cdir, f"{clip_id}_workpiece*")):
+            shutil.copy2(fp_m, os.path.join(MODELS_DIR, os.path.basename(fp_m)))
+        return out_obj if os.path.isfile(out_obj) else None
+    except Exception:
+        return None
+
+
 def reidentify_objects_across_cuts(shot_tracks: List[Dict], use_gpu: bool = False) -> List[Dict]:
     """
     Merges object tracks discovered across multiple 0-cut shots of the same parent
@@ -389,13 +508,16 @@ def process_video_shots(
     use_gpu: bool = False,
     object_3d_plugin: str = "hunyuan3d",
     bundle_zip_path: str = "",
+    cache_dir: str = "",
+    force_recompute: bool = False,
+    reuse_3d_meshes: bool = False,
 ) -> Dict:
     """
     Runs Opsis extraction across one or more 0-cut shots using **Staged Batch GPU
     Execution**: each heavy foundation model (`BiRefNet`, `Depth-Pro`, `VGGT-1B`,
     `Hunyuan3D-2mini/2mv`, `Florence-2`, `DINOv2`) is loaded ONCE for the entire
-    batch, processes all clips, and is immediately unloaded before the next model
-    loads — eliminating N× reload overhead and preventing T4/Colab OOM kills.
+    batch, processes all uncached clips, and is immediately unloaded before the
+    next model loads — eliminating N× reload overhead and preventing T4/Colab OOM kills.
     """
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(CLIPS_DIR, exist_ok=True)
@@ -403,10 +525,26 @@ def process_video_shots(
     os.makedirs(MODELS_DIR, exist_ok=True)
     t0 = time.time()
 
-    # ── PASS 1 (CPU): Video metadata + multi-object discovery across ALL clips ──
+    # ── PASS 1 (CPU): SHA-256 cache check + multi-object discovery across uncached clips ──
     states: List[Dict] = []
+    cached_results: List[Dict] = []
     for mp4 in mp4_paths:
         clip_id = os.path.splitext(os.path.basename(mp4))[0]
+        fp = compute_opsis_fingerprint(has_hands=has_hands, use_gpu=use_gpu, object_3d_plugin=object_3d_plugin, mp4_path=mp4)
+        if not force_recompute and cache_dir:
+            hit = _restore_opsis_clip_cache(clip_id, fp, cache_dir)
+            if hit is not None:
+                print(f"[CACHE HIT] {clip_id} clean (fp={fp}) — restored in 0.1s!", flush=True)
+                cached_results.append({
+                    "clip_id": clip_id,
+                    "trajectory_path": os.path.join(PROCESSED_DIR, f"{clip_id}_trajectory.json"),
+                    "obj_url": hit.get("obj_url", ""),
+                    "mesh_solver": hit.get("mesh_solver", "cached"),
+                    "num_objects": int(hit.get("num_objects", 0)),
+                    "cache_hit": True,
+                })
+                continue
+
         cap = cv2.VideoCapture(mp4)
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1280
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 720
@@ -431,7 +569,7 @@ def process_video_shots(
             flush=True,
         )
         states.append({
-            "mp4": mp4, "clip_id": clip_id, "w": w, "h": h, "fps": fps,
+            "mp4": mp4, "clip_id": clip_id, "fp": fp, "w": w, "h": h, "fps": fps,
             "n_frames": n_frames, "dur_sec": dur_sec,
             "fx": fx, "fy": fy, "cx": cx, "cy": cy, "z_ref_mm": 750.0,
             "per_obj_depths": {}, "tracks": tracks, "seg_backend": "passthrough",
@@ -539,10 +677,17 @@ def process_video_shots(
         })
 
     # ── PASS 6 (GPU Model 4 — Hunyuan3D-2mini/2mv / SF3D, loaded ONCE for ALL clips) ──
-    if use_gpu:
+    if use_gpu and states:
         print(f"[BATCH PASS 6/8] Single-pass 3D Mesh Reconstruction ({object_3d_plugin}) across {len(states)} clip(s)...", flush=True)
         from opsis.object_3d_plugins import reconstruct_object_3d_multiview
         for st in states:
+            if reuse_3d_meshes:
+                reused = _restore_cached_3d_mesh(st["clip_id"], cache_dir)
+                if reused:
+                    st["obj_url_out"] = f"/data/models/{st['clip_id']}_workpiece.obj"
+                    st["mesh_solver_used"] = "cached_3d_mesh (--reuse-3d-meshes)"
+                    print(f"  [MESH CACHE HIT] Reusing {st['clip_id']}_workpiece.obj (0s GPU)", flush=True)
+                    continue
             if not (st["primary_tr"] and st["primary_crops"]):
                 continue
             try:
@@ -680,10 +825,14 @@ def process_video_shots(
             json.dump(meta_obj, mf, indent=2)
 
         shot_tracks.append({"shot_id": cid, "mp4_path": st["mp4"], "tracks": st["tracks"]})
-        results.append({
+        res_entry = {
             "clip_id": cid, "trajectory_path": traj_path, "obj_url": st["obj_url_out"],
             "mesh_solver": st["mesh_solver_used"], "num_objects": len(scene_objects_full),
-        })
+            "cache_hit": False,
+        }
+        results.append(res_entry)
+        _save_opsis_clip_cache(cid, st["fp"], cache_dir, res_entry)
+    results = cached_results + results
     if use_gpu:
         unload_florence2()
         unload_3d_plugins()
@@ -769,6 +918,9 @@ def cmd_process(args: argparse.Namespace) -> int:
         use_gpu=args.use_gpu,
         object_3d_plugin=args.object_3d_plugin,
         bundle_zip_path=args.bundle_zip,
+        cache_dir=args.cache_dir,
+        force_recompute=args.force_recompute,
+        reuse_3d_meshes=args.reuse_3d_meshes,
     )
     print(json.dumps(manifest, indent=2))
     return 0
@@ -808,6 +960,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--use-gpu", action="store_true", help="Enable GPU 3D reconstruction (Hunyuan3D-2mini / SF3D + SAM-2 + DepthPro)")
     p_proc.add_argument("--object-3d-plugin", default="hunyuan3d", help="Primary 3D generator: hunyuan3d (default, SF3D fallback), sf3d, auto")
     p_proc.add_argument("--slice-cuts", action="store_true", help="Auto-slice local MP4 into 0-cut shots before object extraction")
+    p_proc.add_argument("--cache-dir", default="", help="Optional persistent per-clip SHA-256 cache directory (e.g. MyDrive/Opsis_Clip_Cache)")
+    p_proc.add_argument("--force-recompute", action="store_true", help="Ignore clip cache and recompute all clips from scratch")
+    p_proc.add_argument("--reuse-3d-meshes", action="store_true", help="Reuse cached *_workpiece.obj meshes to skip Hunyuan3D when iterating on VLM/scale/Studio")
     p_proc.set_defaults(func=cmd_process)
 
     p_exp = sub.add_parser("export-praxis", help="Export Opsis 3D object packs ready for Praxis consumption")
