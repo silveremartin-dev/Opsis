@@ -271,9 +271,13 @@ def _plugin_sf3d(
                 meshes, _ = _SF3D_MODEL.run_image([pil_img], bake_resolution=512, remesh="none")
             mesh_out = meshes[0]
         else:
+            from PIL import Image
             print("  [3D-PLUGIN:sf3d/triposr] Running TripoSR 360-deg reconstruction...", flush=True)
+            # Composite RGBA cutout onto neutral 50% gray background so TripoSR never sees raw wall/table pixels!
+            gray_bg = Image.new("RGBA", pil_img.size, (127, 127, 127, 255))
+            triposr_rgb = Image.alpha_composite(gray_bg, pil_img.convert("RGBA")).convert("RGB")
             with torch.no_grad():
-                scene_codes = _SF3D_MODEL([pil_img.convert("RGB")], device="cuda")
+                scene_codes = _SF3D_MODEL([triposr_rgb], device="cuda")
                 meshes = _SF3D_MODEL.extract_mesh(scene_codes, has_vertex_color=False, resolution=192)
             mesh_out = meshes[0]
 
@@ -690,8 +694,13 @@ def reconstruct_object_3d_multiview(
             if built and os.path.isfile(built):
                 qa = audit_reconstructed_object_3d(built, target_dims_mm, reference_crop_rgba=best_crop)
                 raw_score = float(qa.get("filter_score", 0.5))
-                # Calibrate ranking score so blocky CAD doesn't unfairly beat organic GPU diffusion meshes
-                rank_score = raw_score if (is_prismatic or m_id != "gemini3d") else max(0.0, raw_score - 0.14)
+                # Calibrate ranking score so flat extruded silhouette & blocky CAD don't unfairly beat real 360-deg GPU diffusion meshes
+                if m_id == "silhouette":
+                    rank_score = max(0.0, raw_score - 0.18)
+                elif m_id == "gemini3d" and not is_prismatic:
+                    rank_score = max(0.0, raw_score - 0.14)
+                else:
+                    rank_score = raw_score
                 candidates.append({
                     "id": m_id,
                     "label": m_label,
