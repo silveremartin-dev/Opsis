@@ -169,6 +169,83 @@ def _make_rgba_cutout_pil(bgr_frame: np.ndarray, obj_mask: np.ndarray):
     return Image.fromarray(np.dstack([crop_rgb, alpha]), mode="RGBA")
 
 
+def _make_square_padded_rgb(
+    pil_rgba,
+    bg_color=(255, 255, 255),
+    size: int = 512,
+    pad_ratio: float = 0.14,
+):
+    """Centers an RGBA cutout on a clean square solid-color background (preserves aspect ratio)."""
+    from PIL import Image
+
+    rgba = pil_rgba.convert("RGBA")
+    w, h = rgba.size
+    inner = max(32, int(round(size * (1.0 - 2.0 * pad_ratio))))
+    scale = min(inner / max(w, 1), inner / max(h, 1))
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    resized = rgba.resize((nw, nh), Image.LANCZOS)
+    canvas = Image.new("RGBA", (size, size), (*bg_color, 255))
+    ox, oy = (size - nw) // 2, (size - nh) // 2
+    canvas.paste(resized, (ox, oy), resized)
+    return canvas.convert("RGB")
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _isolated_repo_src(repo_dir: str):
+    """
+    Temporarily isolates `sys.modules['src*']` and `sys.path[0]` to `repo_dir` so
+    external repos with a top-level `src/` package (like InstantMesh) never collide
+    with Opsis's own `/content/Opsis/src/` package.
+    """
+    saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules.keys()) if k == "src" or k.startswith("src.")}
+    old_path = list(sys.path)
+    sys.path.insert(0, repo_dir)
+    try:
+        yield
+    finally:
+        for k in list(sys.modules.keys()):
+            if k == "src" or k.startswith("src."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_mods)
+        sys.path[:] = old_path
+
+
+_PLUGIN_FAILURE_REASONS: Dict[str, str] = {}
+
+
+def get_plugin_failure_summary() -> Dict[str, str]:
+    """Returns `{plugin_id: error_message}` for any 3D plugins that failed to load."""
+    return dict(_PLUGIN_FAILURE_REASONS)
+
+
+def _extract_trimesh_from_output(out) -> Optional["trimesh.Trimesh"]:
+    """Converts common generative 3D outputs (Trimesh, Scene, or (verts, faces)) to Trimesh."""
+    if isinstance(out, trimesh.Trimesh):
+        return out
+    if isinstance(out, trimesh.Scene):
+        return trimesh.util.concatenate(tuple(out.geometry.values()))
+    if hasattr(out, "meshes") and out.meshes:
+        return _extract_trimesh_from_output(out.meshes[0])
+    if hasattr(out, "samples") and out.samples:
+        return _extract_trimesh_from_output(out.samples[0])
+    if isinstance(out, (tuple, list)) and len(out) >= 2:
+        v, f = out[0], out[1]
+        if hasattr(v, "detach"):
+            v = v.detach().cpu().numpy()
+        if hasattr(f, "detach"):
+            f = f.detach().cpu().numpy()
+        v_np = np.asarray(v, dtype=np.float32)
+        f_np = np.asarray(f, dtype=np.int64)
+        if v_np.ndim == 2 and v_np.shape[1] == 3 and f_np.ndim == 2 and f_np.shape[1] == 3:
+            return trimesh.Trimesh(vertices=v_np, faces=f_np, process=False)
+    if isinstance(out, (tuple, list)) and len(out) == 1:
+        return _extract_trimesh_from_output(out[0])
+    return None
+
+
 def _plugin_triposg(
     bgr_frame: np.ndarray,
     obj_mask: np.ndarray,
@@ -190,26 +267,33 @@ def _plugin_triposg(
         pil_img = _make_rgba_cutout_pil(bgr_frame, obj_mask)
         if pil_img is None:
             return None
+        triposg_rgb = _make_square_padded_rgb(pil_img, bg_color=(255, 255, 255), size=512, pad_ratio=0.14)
         if _TRIPOSG_PIPE is None:
             from huggingface_hub import snapshot_download
-            from triposg.schedulers.scheduling_rectified_flow import RectifiedFlowScheduler
             print("  [3D-PLUGIN:triposg] Loading VAST-AI/TripoSG on CUDA GPU...", flush=True)
             local_dir = snapshot_download("VAST-AI/TripoSG")
-            sched = RectifiedFlowScheduler.from_pretrained(local_dir, subfolder="scheduler")
-            _TRIPOSG_PIPE = TripoSGPipeline.from_pretrained(
-                local_dir,
-                scheduler=sched,
-                torch_dtype=torch.float16,
-            ).to("cuda")
+            _TRIPOSG_PIPE = TripoSGPipeline.from_pretrained(local_dir).to("cuda", dtype=torch.float16)
+        else:
+            _TRIPOSG_PIPE.to("cuda")
         print("  [3D-PLUGIN:triposg] Running TripoSG 360-deg Image-to-3D...", flush=True)
         with torch.no_grad():
-            out = _TRIPOSG_PIPE(image=pil_img, num_inference_steps=30)
-        mesh_out = out.meshes[0] if hasattr(out, "meshes") else out[0]
+            try:
+                out = _TRIPOSG_PIPE(image=triposg_rgb, num_inference_steps=25, guidance_scale=7.0)
+            except TypeError:
+                out = _TRIPOSG_PIPE(image=triposg_rgb, num_inference_steps=25)
+        mesh_out = _extract_trimesh_from_output(out)
+        if mesh_out is None or len(mesh_out.vertices) < 10:
+            raise RuntimeError(f"Unexpected TripoSG output type: {type(out).__name__}")
         print(f"  [OK] TripoSG 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        try:
+            _TRIPOSG_PIPE.to("cpu")
+        except Exception:
+            pass
         _free_gpu_memory()
         return res
     except Exception as e:
+        _PLUGIN_FAILURE_REASONS["triposg"] = str(e)
         print(f"  [!] TripoSG plugin unavailable ({e}), skipping on remaining clips.", flush=True)
         _TRIPOSG_FAILED = True
         return None
@@ -264,6 +348,8 @@ def _plugin_sf3d(
                 _SF3D_MODEL.renderer.set_chunk_size(8192)
                 _SF3D_MODEL.to("cuda")
                 _SF3D_BACKEND = "triposr"
+        else:
+            _SF3D_MODEL.to("cuda")
 
         if _SF3D_BACKEND == "sf3d":
             print("  [3D-PLUGIN:sf3d] Running SF3D 360-deg reconstruction...", flush=True)
@@ -271,11 +357,9 @@ def _plugin_sf3d(
                 meshes, _ = _SF3D_MODEL.run_image([pil_img], bake_resolution=512, remesh="none")
             mesh_out = meshes[0]
         else:
-            from PIL import Image
             print("  [3D-PLUGIN:sf3d/triposr] Running TripoSR 360-deg reconstruction...", flush=True)
-            # Composite RGBA cutout onto neutral 50% gray background so TripoSR never sees raw wall/table pixels!
-            gray_bg = Image.new("RGBA", pil_img.size, (127, 127, 127, 255))
-            triposr_rgb = Image.alpha_composite(gray_bg, pil_img.convert("RGBA")).convert("RGB")
+            # Composite RGBA cutout onto square neutral 50% gray background so TripoSR never sees raw wall/table pixels!
+            triposr_rgb = _make_square_padded_rgb(pil_img, bg_color=(127, 127, 127), size=512, pad_ratio=0.14)
             with torch.no_grad():
                 scene_codes = _SF3D_MODEL([triposr_rgb], device="cuda")
                 meshes = _SF3D_MODEL.extract_mesh(scene_codes, has_vertex_color=False, resolution=192)
@@ -283,9 +367,14 @@ def _plugin_sf3d(
 
         print(f"  [OK] {_SF3D_BACKEND.upper()} 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        try:
+            _SF3D_MODEL.to("cpu")
+        except Exception:
+            pass
         _free_gpu_memory()
         return res
     except Exception as e:
+        _PLUGIN_FAILURE_REASONS["sf3d"] = str(e)
         print(f"  [!] SF3D/TripoSR plugin unavailable ({e}), skipping on remaining clips.", flush=True)
         _SF3D_FAILED = True
         return None
@@ -310,6 +399,8 @@ def _plugin_trellis(
         import torch
         if not torch.cuda.is_available():
             return None
+        os.environ.setdefault("SPCONV_ALGO", "native")
+        os.environ.setdefault("ATTN_BACKEND", "sdpa")
         _ensure_repo_on_syspath("/content/TRELLIS")
         from PIL import Image
         from trellis.pipelines import TrellisImageTo3DPipeline
@@ -317,15 +408,18 @@ def _plugin_trellis(
         pil_imgs = []
         for c in (crops_rgba or [])[:4]:
             if c is not None and getattr(c, "ndim", 0) == 3 and c.shape[0] >= 16 and c.shape[1] >= 16:
-                pil_imgs.append(Image.fromarray(c[:, :, :4] if c.shape[2] == 4 else c[:, :, :3]))
+                raw_p = Image.fromarray(c[:, :, :4] if c.shape[2] == 4 else c[:, :, :3])
+                pil_imgs.append(_make_square_padded_rgb(raw_p, bg_color=(255, 255, 255), size=512, pad_ratio=0.12))
         if not pil_imgs:
             p0 = _make_rgba_cutout_pil(bgr_frame, obj_mask)
             if p0 is None:
                 return None
-            pil_imgs = [p0]
+            pil_imgs = [_make_square_padded_rgb(p0, bg_color=(255, 255, 255), size=512, pad_ratio=0.12)]
         if _TRELLIS_PIPE is None:
             print("  [3D-PLUGIN:trellis] Loading Microsoft TRELLIS on CUDA GPU...", flush=True)
             _TRELLIS_PIPE = TrellisImageTo3DPipeline.from_pretrained("JeffreyXiang/TRELLIS-image-large")
+            _TRELLIS_PIPE.cuda()
+        else:
             _TRELLIS_PIPE.cuda()
         if len(pil_imgs) >= 2 and hasattr(_TRELLIS_PIPE, "run_multi_image"):
             print(f"  [3D-PLUGIN:trellis] Running Microsoft TRELLIS native multi-view ({len(pil_imgs)} views)...", flush=True)
@@ -336,9 +430,14 @@ def _plugin_trellis(
         mesh_out = outputs["mesh"][0].to_trimesh()
         print(f"  [OK] TRELLIS 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        try:
+            _TRELLIS_PIPE.cpu()
+        except Exception:
+            pass
         _free_gpu_memory()
         return res
     except Exception as e:
+        _PLUGIN_FAILURE_REASONS["trellis"] = str(e)
         print(f"  [!] TRELLIS plugin unavailable ({e}), skipping on remaining clips.", flush=True)
         _TRELLIS_FAILED = True
         return None
@@ -346,6 +445,27 @@ def _plugin_trellis(
 
 _INSTANTMESH_PIPE = None
 _INSTANTMESH_FAILED = False
+
+
+def _patch_instantmesh_zero123plus_for_modern_diffusers(repo_dir: str) -> None:
+    """Patches minor diffusers>=0.30 API drift inside InstantMesh's zero123plus/pipeline.py."""
+    p = os.path.join(repo_dir, "zero123plus", "pipeline.py")
+    if not os.path.isfile(p):
+        return
+    try:
+        txt = open(p, "r", encoding="utf-8", errors="ignore").read()
+        changed = False
+        # Replace deprecated diffusers.utils.randn_tensor import path if present
+        if "from diffusers.utils import" in txt and "randn_tensor" in txt and "diffusers.utils.torch_utils" not in txt:
+            txt = txt.replace(
+                "from diffusers.utils import ",
+                "from diffusers.utils.torch_utils import randn_tensor\nfrom diffusers.utils import ",
+            )
+            changed = True
+        if changed:
+            open(p, "w", encoding="utf-8").write(txt)
+    except Exception:
+        pass
 
 
 def _plugin_instantmesh(
@@ -356,7 +476,8 @@ def _plugin_instantmesh(
 ) -> Optional[str]:
     """
     Level-2 Plugin: TencentARC InstantMesh (the single-frame 3D reconstruction
-    backbone used inside EasyHOI) via diffusers Zero123++ + LRM mesh extraction.
+    backbone used inside EasyHOI) via Zero123++ 6-view diffusion + LRM FlexiCubes.
+    Runs with isolated `sys.modules['src']` so it never collides with Opsis's `src/`.
     """
     global _INSTANTMESH_PIPE, _INSTANTMESH_FAILED
     if _INSTANTMESH_FAILED:
@@ -365,62 +486,87 @@ def _plugin_instantmesh(
         import torch
         if not torch.cuda.is_available():
             return None
-        _ensure_repo_on_syspath("/content/InstantMesh")
-        from PIL import Image
+        repo_dir = "/content/InstantMesh"
+        if not os.path.isdir(repo_dir):
+            raise FileNotFoundError(f"InstantMesh repo not found: {repo_dir}")
+        _patch_instantmesh_zero123plus_for_modern_diffusers(repo_dir)
         from diffusers import DiffusionPipeline, EulerAncestralDiscreteScheduler
 
         pil_img = _make_rgba_cutout_pil(bgr_frame, obj_mask)
         if pil_img is None:
             return None
-        if _INSTANTMESH_PIPE is None:
-            print("  [3D-PLUGIN:instantmesh] Loading Zero123++ / InstantMesh on CUDA GPU...", flush=True)
-            from omegaconf import OmegaConf
-            from src.utils.train_util import instantiate_from_config
-            from huggingface_hub import hf_hub_download
+        # Zero123++ expects a 320x320 square RGB image on a clean white background
+        im_rgb = _make_square_padded_rgb(pil_img, bg_color=(255, 255, 255), size=320, pad_ratio=0.14)
 
-            cfg_p = "/content/InstantMesh/configs/instant-mesh-large.yaml"
-            if not os.path.isfile(cfg_p):
-                raise FileNotFoundError(f"InstantMesh config not found: {cfg_p}")
-            cfg = OmegaConf.load(cfg_p)
-            mv_pipe = DiffusionPipeline.from_pretrained(
-                "sudo-ai/zero123plus-v1.2", custom_pipeline="/content/InstantMesh/zero123plus", torch_dtype=torch.float16
-            )
-            mv_pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(mv_pipe.scheduler.config, timestep_spacing="trailing")
+        with _isolated_repo_src(repo_dir):
+            from src.utils.camera_util import get_zero123plus_input_cameras
+
+            if _INSTANTMESH_PIPE is None:
+                print("  [3D-PLUGIN:instantmesh] Loading Zero123++ / InstantMesh on CUDA GPU...", flush=True)
+                from omegaconf import OmegaConf
+                from src.utils.train_util import instantiate_from_config
+                from huggingface_hub import hf_hub_download
+
+                cfg_p = os.path.join(repo_dir, "configs", "instant-mesh-large.yaml")
+                if not os.path.isfile(cfg_p):
+                    raise FileNotFoundError(f"InstantMesh config not found: {cfg_p}")
+                cfg = OmegaConf.load(cfg_p)
+                mv_pipe = DiffusionPipeline.from_pretrained(
+                    "sudo-ai/zero123plus-v1.2",
+                    custom_pipeline=os.path.join(repo_dir, "zero123plus"),
+                    torch_dtype=torch.float16,
+                    trust_remote_code=True,
+                )
+                mv_pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(
+                    mv_pipe.scheduler.config, timestep_spacing="trailing"
+                )
+                lrm = instantiate_from_config(cfg.model_config)
+                ckpt_p = hf_hub_download("TencentARC/InstantMesh", "instant_mesh_large.ckpt")
+                sd = torch.load(ckpt_p, map_location="cpu", weights_only=False)["state_dict"]
+                sd = {k[14:]: v for k, v in sd.items() if k.startswith("lrm_generator.")}
+                lrm.load_state_dict(sd, strict=True)
+                lrm = lrm.eval()
+                _INSTANTMESH_PIPE = (mv_pipe, lrm)
+
+            mv_pipe, lrm = _INSTANTMESH_PIPE
+            print("  [3D-PLUGIN:instantmesh] Running InstantMesh single-frame 3D (Zero123++ -> LRM)...", flush=True)
+            # Stage 1: Zero123++ 6-view diffusion on GPU, then offload to CPU to save T4 VRAM
             mv_pipe.to("cuda")
-            lrm = instantiate_from_config(cfg.model_config)
-            ckpt_p = hf_hub_download("TencentARC/InstantMesh", "instant_mesh_large.ckpt")
-            sd = torch.load(ckpt_p, map_location="cpu")["state_dict"]
-            sd = {k[14:]: v for k, v in sd.items() if k.startswith("lrm_generator.")}
-            lrm.load_state_dict(sd, strict=True)
-            lrm = lrm.to("cuda").eval()
-            lrm.init_flexicubes_geometry("cuda", fovy=30.0)
-            _INSTANTMESH_PIPE = (mv_pipe, lrm)
+            with torch.no_grad():
+                mv_out = mv_pipe(im_rgb, num_inference_steps=30).images[0]
+            mv_pipe.to("cpu")
+            _free_gpu_memory()
 
-        mv_pipe, lrm = _INSTANTMESH_PIPE
-        print("  [3D-PLUGIN:instantmesh] Running InstantMesh single-frame 3D...", flush=True)
-        mv_out = mv_pipe(pil_img, num_inference_steps=30).images[0]
-        # Split 3x2 Zero123++ grid into 6 views
-        arr = np.asarray(mv_out, dtype=np.float32) / 255.0
-        H_g, W_g = arr.shape[:2]
-        h_t, w_t = H_g // 3, W_g // 2
-        views = []
-        for r in range(3):
-            for c in range(2):
-                v = arr[r * h_t : (r + 1) * h_t, c * w_t : (c + 1) * w_t]
-                views.append(torch.from_numpy(v).permute(2, 0, 1))
-        imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda")
-        from src.utils.camera_util import get_zero123plus_input_cameras
-        cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda")
-        with torch.no_grad():
-            planes = lrm.forward_planes(imgs_t, cams)
-            mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
-            verts_m, faces_m = mesh_raw[0].cpu().numpy(), mesh_raw[1].cpu().numpy()
+            # Split 3x2 Zero123++ grid into 6 views
+            arr = np.asarray(mv_out, dtype=np.float32) / 255.0
+            H_g, W_g = arr.shape[:2]
+            h_t, w_t = H_g // 3, W_g // 2
+            views = []
+            for r in range(3):
+                for c in range(2):
+                    v = arr[r * h_t : (r + 1) * h_t, c * w_t : (c + 1) * w_t]
+                    views.append(torch.from_numpy(v).permute(2, 0, 1))
+            imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda")
+            cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda")
+
+            # Stage 2: LRM FlexiCubes mesh extraction on GPU, then offload to CPU
+            lrm.to("cuda")
+            if getattr(lrm, "geometry", None) is None or not getattr(lrm, "_fc_ready", False):
+                lrm.init_flexicubes_geometry("cuda", fovy=30.0)
+                lrm._fc_ready = True
+            with torch.no_grad():
+                planes = lrm.forward_planes(imgs_t, cams)
+                mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
+                verts_m, faces_m = mesh_raw[0].cpu().numpy(), mesh_raw[1].cpu().numpy()
+            lrm.to("cpu")
+
         mesh_out = trimesh.Trimesh(vertices=verts_m, faces=faces_m, process=False)
         print(f"  [OK] InstantMesh 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
         _free_gpu_memory()
         return res
     except Exception as e:
+        _PLUGIN_FAILURE_REASONS["instantmesh"] = str(e)
         print(f"  [!] InstantMesh plugin unavailable ({e}), skipping on remaining clips.", flush=True)
         _INSTANTMESH_FAILED = True
         return None

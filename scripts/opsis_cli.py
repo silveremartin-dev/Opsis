@@ -1239,6 +1239,17 @@ def process_video_shots(
                             st["collision_obj_path"] = it["collision_obj_path"]
                 except Exception as e:
                     print(f"  [!] 3D reconstruction failed for {cid}/{it['name']}: {e}", flush=True)
+        try:
+            from opsis.object_3d_plugins import get_plugin_failure_summary
+            _fails = get_plugin_failure_summary()
+            if _fails:
+                print("[ALL-3D PLUGIN STATUS] Skipped plugins:", flush=True)
+                for _k, _err in _fails.items():
+                    print(f"  - {_k}: {_err}", flush=True)
+            else:
+                print("[ALL-3D PLUGIN STATUS] All enabled 3D plugins ran with 0 load failures!", flush=True)
+        except Exception:
+            pass
         unload_3d_plugins()
 
     # Assemble Studio JSON trajectories, real 3D Auto-QA, and save to Opsis_Clip_Cache
