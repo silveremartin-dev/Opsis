@@ -78,6 +78,7 @@ from src.pose_extraction.youtube_object_tracker import estimate_youtube_camera_i
 CLIPS_DIR = os.path.join(REPO_ROOT, "data", "clips")
 PROCESSED_DIR = os.path.join(REPO_ROOT, "data", "processed")
 MODELS_DIR = os.path.join(REPO_ROOT, "data", "models")
+DEFAULT_CACHE_DIR = os.path.join(REPO_ROOT, "data", "clip_cache")
 
 
 def compute_opsis_fingerprint(
@@ -105,6 +106,8 @@ def compute_opsis_fingerprint(
         "opsis/grounded_sam2_detector.py",
         "opsis/object_3d_plugins.py",
         "opsis/object_mesh_3d_gen.py",
+        "opsis/gemini_3d_builder.py",
+        "opsis/video_tracker.py",
         "opsis/visual_reid.py",
         "opsis/mesh_qa.py",
         "scripts/opsis_cli.py",
@@ -178,25 +181,120 @@ def _save_opsis_clip_cache(clip_id: str, fp: str, cache_dir: str, summary: Dict)
         pass
 
 
-def _restore_cached_3d_mesh(clip_id: str, cache_dir: str) -> Optional[str]:
-    """Copies previously generated `<clip_id>_workpiece.*` meshes from cache (used by `--reuse-3d-meshes`)."""
+def _compute_pass1_fingerprint(mp4_path: str, video_ctx: str = "") -> str:
+    """Fingerprint for Stage-1 Gemini 1-FPS discovery (invalidated only if MP4, title, or identifier code changes)."""
+    import hashlib
+
+    h = hashlib.sha256()
+    id_p = os.path.join(REPO_ROOT, "opsis", "visual_object_identifier.py")
+    if os.path.isfile(id_p):
+        with open(id_p, "rb") as f:
+            h.update(f.read().replace(b"\r\n", b"\n"))
+    h.update(f"|ctx={video_ctx}".encode("utf-8"))
+    if mp4_path and os.path.isfile(mp4_path):
+        st = os.stat(mp4_path)
+        h.update(f"|size={st.st_size}".encode("utf-8"))
+        with open(mp4_path, "rb") as mf:
+            h.update(mf.read(65536))
+    return h.hexdigest()[:16]
+
+
+def _load_pass1_gemini_cache(clip_id: str, expected_p1_fp: str, cache_dir: str) -> Optional[List[Dict]]:
+    """Loads cached Pass-1 Gemini 1-FPS grounded detections for `clip_id` (0 API calls on hit)."""
+    import base64
+
+    if not cache_dir:
+        return None
+    p = os.path.join(cache_dir, clip_id, "pass1_gemini1fps.json")
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if payload.get("pass1_fingerprint") != expected_p1_fp:
+            return None
+        objs = payload.get("objects") or []
+        for o in objs:
+            if isinstance(o.get("crop_jpeg_b64"), str):
+                o["crop_jpeg"] = base64.b64decode(o.pop("crop_jpeg_b64"))
+            for mc in (o.get("multi_angle_crops") or []):
+                if isinstance(mc.get("crop_jpeg_b64"), str):
+                    mc["crop_jpeg"] = base64.b64decode(mc.pop("crop_jpeg_b64"))
+            if isinstance(o.get("confirmed_slots"), dict):
+                o["confirmed_slots"] = {int(k): (int(v[0]), list(v[1])) for k, v in o["confirmed_slots"].items()}
+        return objs if objs else None
+    except Exception:
+        return None
+
+
+def _save_pass1_gemini_cache(clip_id: str, p1_fp: str, g_objs: List[Dict], cache_dir: str) -> None:
+    """Persists Pass-1 Gemini 1-FPS detections immediately so API results are never lost on crash or rerun."""
+    import base64
+
+    if not cache_dir or not g_objs:
+        return
+    try:
+        cdir = os.path.join(cache_dir, clip_id)
+        os.makedirs(cdir, exist_ok=True)
+        ser_objs = []
+        for o in g_objs:
+            rec = {k: v for k, v in o.items() if k not in ("crop_jpeg", "multi_angle_crops", "confirmed_slots")}
+            if isinstance(o.get("crop_jpeg"), (bytes, bytearray)):
+                rec["crop_jpeg_b64"] = base64.b64encode(o["crop_jpeg"]).decode("ascii")
+            ser_mc = []
+            for mc in (o.get("multi_angle_crops") or []):
+                mc_rec = {k: v for k, v in mc.items() if k != "crop_jpeg"}
+                if isinstance(mc.get("crop_jpeg"), (bytes, bytearray)):
+                    mc_rec["crop_jpeg_b64"] = base64.b64encode(mc["crop_jpeg"]).decode("ascii")
+                ser_mc.append(mc_rec)
+            rec["multi_angle_crops"] = ser_mc
+            if isinstance(o.get("confirmed_slots"), dict):
+                rec["confirmed_slots"] = {str(k): [int(v[0]), list(v[1])] for k, v in o["confirmed_slots"].items()}
+            ser_objs.append(rec)
+        tmp_p = os.path.join(cdir, "pass1_gemini1fps.json.tmp")
+        out_p = os.path.join(cdir, "pass1_gemini1fps.json")
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump({"pass1_fingerprint": p1_fp, "objects": ser_objs}, f)
+        os.replace(tmp_p, out_p)
+    except Exception:
+        pass
+
+
+def _restore_cached_3d_mesh(clip_id: str, cache_dir: str, suffix: str = "workpiece") -> Optional[str]:
+    """Copies previously generated `<clip_id>_<suffix>.*` meshes from cache (used by `--reuse-3d-meshes`)."""
     import shutil
 
-    out_obj = os.path.join(MODELS_DIR, f"{clip_id}_workpiece.obj")
+    out_obj = os.path.join(MODELS_DIR, f"{clip_id}_{suffix}.obj")
     if os.path.isfile(out_obj):
         return out_obj
     if not cache_dir:
         return None
     cdir = os.path.join(cache_dir, clip_id)
-    cached_obj = os.path.join(cdir, f"{clip_id}_workpiece.obj")
+    cached_obj = os.path.join(cdir, f"{clip_id}_{suffix}.obj")
     if not os.path.isfile(cached_obj):
         return None
     try:
-        for fp_m in glob.glob(os.path.join(cdir, f"{clip_id}_workpiece*")):
+        for fp_m in glob.glob(os.path.join(cdir, f"{clip_id}_{suffix}*")):
             shutil.copy2(fp_m, os.path.join(MODELS_DIR, os.path.basename(fp_m)))
         return out_obj if os.path.isfile(out_obj) else None
     except Exception:
         return None
+
+
+def _save_cached_3d_mesh(clip_id: str, cache_dir: str, suffix: str = "workpiece") -> None:
+    """Incrementally persists `<clip_id>_<suffix>.*` meshes into `cache_dir` right after Pass 6 builds them."""
+    import shutil
+
+    if not cache_dir:
+        return
+    try:
+        cdir = os.path.join(cache_dir, clip_id)
+        os.makedirs(cdir, exist_ok=True)
+        for fp_m in glob.glob(os.path.join(MODELS_DIR, f"{clip_id}_{suffix}*")):
+            if os.path.isfile(fp_m):
+                shutil.copy2(fp_m, os.path.join(cdir, os.path.basename(fp_m)))
+    except Exception:
+        pass
 
 
 def reidentify_objects_across_cuts(shot_tracks: List[Dict], use_gpu: bool = False) -> List[Dict]:
@@ -898,9 +996,15 @@ def process_video_shots(
         video_ctx = _resolve_video_title_context(clip_id)
         discovery_backend = "gemini_vision_grounded"
         g_ident = VisualObjectIdentifier()
-        if g_ident.gemini_api_key:
+        p1_fp = _compute_pass1_fingerprint(mp4, video_ctx)
+        cached_g_objs = None if force_recompute else _load_pass1_gemini_cache(clip_id, p1_fp, cache_dir)
+        if cached_g_objs:
+            print(f"  [PASS-1 CACHE HIT] {clip_id}: restored {len(cached_g_objs)} Gemini-1FPS object(s) (0 API calls)", flush=True)
+            tracks = _convert_grounded_dicts_to_tracks(cached_g_objs, w, h, fps, has_hands, max_objects=8)
+        elif g_ident.gemini_api_key:
             g_objs = g_ident.discover_scene_objects_gemini_vision(mp4, video_title_context=video_ctx, sample_fps=1.0)
             if g_objs:
+                _save_pass1_gemini_cache(clip_id, p1_fp, g_objs, cache_dir)
                 tracks = _convert_grounded_dicts_to_tracks(g_objs, w, h, fps, has_hands, max_objects=8)
         if not tracks and use_gpu:
             discovery_backend = "florence2_first"
@@ -1090,15 +1194,17 @@ def process_video_shots(
             cid = st["clip_id"]
             for idx_d, it in enumerate((st.get("dedup_items") or [])[:4]):
                 is_primary = (idx_d == 0)
-                out_obj_p = os.path.join(MODELS_DIR, f"{cid}_workpiece.obj" if is_primary else f"{cid}_obj{idx_d}.obj")
+                mesh_suffix = "workpiece" if is_primary else f"obj{idx_d}"
+                out_obj_p = os.path.join(MODELS_DIR, f"{cid}_{mesh_suffix}.obj")
                 rel_url = f"/data/models/{os.path.basename(out_obj_p)}"
-                if reuse_3d_meshes and is_primary:
-                    reused = _restore_cached_3d_mesh(cid, cache_dir)
+                if reuse_3d_meshes:
+                    reused = _restore_cached_3d_mesh(cid, cache_dir, suffix=mesh_suffix)
                     if reused:
                         it["obj_url"] = rel_url
                         it["mesh_solver"] = "cached_3d_mesh (--reuse-3d-meshes)"
-                        st["obj_url_out"] = rel_url
-                        st["mesh_solver_used"] = it["mesh_solver"]
+                        if is_primary:
+                            st["obj_url_out"] = rel_url
+                            st["mesh_solver_used"] = it["mesh_solver"]
                         continue
                 if not it["crops"]:
                     continue
@@ -1123,6 +1229,7 @@ def process_video_shots(
                         it["mesh_solver"] = f"{it['mesh_solver']} + {mv_tag} 6-Face Bake ({len(it['crops'])} views)"
                         it["obj_url"] = rel_url
                         it["collision_obj_path"] = export_coacd_collision_parts(out_obj_p)
+                        _save_cached_3d_mesh(cid, cache_dir, suffix=mesh_suffix)
                         if is_primary:
                             st["obj_url_out"] = rel_url
                             st["mesh_solver_used"] = it["mesh_solver"]
@@ -1377,7 +1484,7 @@ def cmd_process(args: argparse.Namespace) -> int:
         use_gpu=args.use_gpu,
         object_3d_plugin=args.object_3d_plugin,
         bundle_zip_path=args.bundle_zip,
-        cache_dir=args.cache_dir,
+        cache_dir="" if getattr(args, "no_cache", False) else args.cache_dir,
         force_recompute=args.force_recompute,
         reuse_3d_meshes=args.reuse_3d_meshes,
     )
@@ -1419,9 +1526,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--use-gpu", action="store_true", help="Enable GPU 3D reconstruction (Hunyuan3D-2mini / SF3D + SAM-2 + DepthPro)")
     p_proc.add_argument("--object-3d-plugin", default="hunyuan3d", help="Primary 3D generator: hunyuan3d (default, SF3D fallback), sf3d, auto")
     p_proc.add_argument("--slice-cuts", action="store_true", help="Auto-slice local MP4 into 0-cut shots before object extraction")
-    p_proc.add_argument("--cache-dir", default="", help="Optional persistent per-clip SHA-256 cache directory (e.g. MyDrive/Opsis_Clip_Cache)")
+    p_proc.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Persistent per-clip SHA-256 & stage cache directory (defaults to data/clip_cache; e.g. MyDrive/Opsis_Clip_Cache on Colab)")
+    p_proc.add_argument("--no-cache", action="store_true", help="Disable persistent clip & stage caching for this run")
     p_proc.add_argument("--force-recompute", action="store_true", help="Ignore clip cache and recompute all clips from scratch")
-    p_proc.add_argument("--reuse-3d-meshes", action="store_true", help="Reuse cached *_workpiece.obj meshes to skip Hunyuan3D when iterating on VLM/scale/Studio")
+    p_proc.add_argument("--reuse-3d-meshes", action="store_true", help="Reuse cached 3D meshes (primary + secondary) to skip Pass 6 when iterating on VLM/scale/Studio")
     p_proc.set_defaults(func=cmd_process)
 
     p_exp = sub.add_parser("export-praxis", help="Export Opsis 3D object packs ready for Praxis consumption")
