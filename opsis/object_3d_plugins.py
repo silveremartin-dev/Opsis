@@ -139,7 +139,11 @@ def _rescale_and_export_3d_mesh(
     mesh.vertices -= mesh.bounding_box.centroid
     ext = np.maximum(mesh.extents, 1e-4)
     w_mm, d_mm, h_mm = float(target_dims_mm[0]), float(target_dims_mm[1]), float(target_dims_mm[2])
-    mesh.vertices *= np.array([w_mm / ext[0], h_mm / ext[1], d_mm / ext[2]], dtype=np.float64)[None, :]
+    # Isotropic (uniform) scaling preserves the generative 3D model's natural thickness & proportions!
+    # Never stretch X/Y/Z independently (which inflates thin knives/controllers to 3x thickness).
+    target_max = max(w_mm, d_mm, h_mm, 10.0)
+    uniform_scale = target_max / float(np.max(ext))
+    mesh.vertices *= uniform_scale
 
     png_path = os.path.splitext(out_obj_path)[0] + ".png"
     _save_clean_texture_png(bgr_frame, obj_mask, png_path)
@@ -459,6 +463,44 @@ def _try_hunyuan3d_mv_gpu(
         return None
 
 
+def _select_cleanest_crop_for_3d(crops_rgba: List[np.ndarray]) -> np.ndarray:
+    """
+    Picks the single cleanest, least hand-occluded, sharpest RGBA crop across all
+    harvested views for single-view Image-to-3D (`Hunyuan3D-2mini` / `SF3D`):
+      - Rewards high foreground fill (unoccluded silhouette, no thumb slicing the object),
+      - Rewards high Laplacian sharpness (zero motion blur),
+      - Rewards a single connected foreground component (penalizes hand-split masks).
+    """
+    if len(crops_rgba) <= 1:
+        return crops_rgba[0]
+    best_crop = crops_rgba[0]
+    best_score = -1.0
+    for c in crops_rgba:
+        rgb = c[:, :, :3]
+        h, w = rgb.shape[:2]
+        if h < 16 or w < 16:
+            continue
+        alpha = (c[:, :, 3] > 127).astype(np.uint8) if c.shape[2] == 4 else np.ones((h, w), dtype=np.uint8)
+        fg_ratio = float(np.mean(alpha))
+        if fg_ratio < 0.08:
+            continue
+        # Connected components: a thumb cutting across a padlock splits the mask into >=2 large blobs
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(alpha, connectivity=8)
+        if n_lbl > 1:
+            areas = sorted([int(stats[k, cv2.CC_STAT_AREA]) for k in range(1, n_lbl)], reverse=True)
+            solidity = float(areas[0]) / max(1.0, float(sum(areas)))
+        else:
+            solidity = 1.0
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        sharp = min(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 800.0) / 800.0
+        # Prefer centered, non-cropped silhouettes with solid alpha and crisp focus
+        score = (0.45 * solidity) + (0.35 * min(fg_ratio / 0.65, 1.0)) + (0.20 * sharp)
+        if score > best_score:
+            best_score = score
+            best_crop = c
+    return best_crop
+
+
 def _prefers_procedural_cad(object_name: str) -> bool:
     """Routes clean geometric/prismatic objects to Gemini 3.5 Flash CAD in `hybrid` mode."""
     q = (object_name or "").lower()
@@ -551,7 +593,7 @@ def reconstruct_object_3d_multiview(
         if mv_res is not None:
             return mv_res, "level2_hunyuan3d_2mv"
 
-    best = valid[0]
+    best = _select_cleanest_crop_for_3d(valid)
     bgr = cv2.cvtColor(best[:, :, :3], cv2.COLOR_RGB2BGR)
     mask = (best[:, :, 3] > 127).astype(np.uint8) * 255 if best.shape[2] == 4 else np.full(bgr.shape[:2], 255, dtype=np.uint8)
     built, backend = reconstruct_object_3d_with_plugins(

@@ -49,14 +49,14 @@ def _bbox_max_px(bbox_norm: Tuple[float, float, float, float], img_w: int, img_h
 def prior_weight_from_source(source: str, confidence: float = 0.7) -> float:
     """Maps a prior provenance string to its anchor weight in the log-scale graph."""
     s = (source or "").lower()
-    if "hand_ruler" in s:
-        base = 1.0
-    elif "web" in s or "catalog" in s or "verified" in s:
+    if any(k in s for k in ("manufacturer_spec", "curated_manifest", "web", "catalog", "verified")):
+        base = 0.98
+    elif "hand_ruler" in s:
         base = 0.95
     elif "vlm" in s or "gemini" in s:
         base = 0.85
     elif "depth_pro" in s:
-        base = 0.70
+        base = 0.65
     else:
         base = 0.15
     return max(0.05, base * float(np.clip(confidence, 0.1, 1.0)))
@@ -157,14 +157,15 @@ def solve_scene_relative_scales(
         old_max = max(dims)
         new_max = float(np.clip(math.exp(float(x_sol[i])), 8.0, 1200.0))
         scale_factor = new_max / max(old_max, 1e-3)
-        # Guard high-confidence VLM/web/catalog product priors against wild close-up optical distortion
+        # Guard high-confidence manufacturer/curated/VLM/web product priors against wild close-up optical distortion
         src_l = (node.prior_source or "").lower()
-        if node.prior_confidence >= 0.80 and any(k in src_l for k in ("vlm", "gemini", "web", "catalog", "verified")):
-            scale_factor = float(np.clip(scale_factor, 0.70, 1.45))
+        is_trusted_spec = any(k in src_l for k in ("manufacturer_spec", "curated_manifest", "vlm", "gemini", "web", "catalog", "verified"))
+        if node.prior_confidence >= 0.75 and is_trusted_spec:
+            scale_factor = float(np.clip(scale_factor, 0.78, 1.30))
             new_max = old_max * scale_factor
 
-        # Blend multi-view aspect ratios if available and well-conditioned
-        if node.multiview_aspect_ratios and len(node.multiview_aspect_ratios) == 3:
+        # Only blend noisy SfM aspect ratios when the prior is NOT a trusted manufacturer/VLM product spec
+        if not is_trusted_spec and node.multiview_aspect_ratios and len(node.multiview_aspect_ratios) == 3:
             mv = [max(0.15, float(v)) for v in node.multiview_aspect_ratios]
             mv_max = max(mv)
             mv_dims = [new_max * (v / mv_max) for v in mv]
