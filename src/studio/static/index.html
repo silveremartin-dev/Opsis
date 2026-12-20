@@ -253,6 +253,14 @@
             <input type="checkbox" id="chkShowLabels" checked style="accent-color:#a78bfa;">
             <span>3D Labels</span>
           </label>
+          <div id="meshVariantBar" class="pill" style="display:none; border-color:#f59e0b; color:#fde68a; gap:4px;">
+            <span style="font-size:9px; color:#94a3b8;">A/B Mesh:</span>
+            <select id="selMeshVariant" style="padding:1px 4px; font-size:9.5px; border-color:#475569;">
+              <option value="active">Active (Winner)</option>
+              <option value="hunyuan3d">Hunyuan3D</option>
+              <option value="gemini3d">Gemini 3D</option>
+            </select>
+          </div>
         </div>
       </div>
     </section>
@@ -267,9 +275,10 @@
           <div class="card-title"><span>Metric Scale &amp; Physical Spec</span></div>
           <div class="meta-row"><span>Identified Name:</span><span id="lblIdName" class="meta-val" style="color:#38bdf8;">—</span></div>
           <div class="meta-row"><span>VLM Provider:</span><span id="lblIdProv" class="meta-val">—</span></div>
+          <div class="meta-row"><span>Gemini Model:</span><span id="lblGeminiModel" class="meta-val" style="color:#38bdf8;">—</span></div>
           <div class="meta-row"><span>Dimensions (mm):</span><span id="lblDims" class="meta-val" style="color:#fbbf24;">—</span></div>
           <div class="meta-row"><span>Estimated Mass:</span><span id="lblMass" class="meta-val" style="color:#34d399;">—</span></div>
-          <div class="meta-row"><span>3D Engine:</span><span class="meta-val">Hunyuan3D-2mini (SF3D fallback)</span></div>
+          <div class="meta-row"><span>3D Engine:</span><span id="lbl3dEngine" class="meta-val" style="color:#a78bfa;">—</span></div>
         </div>
 
         <div class="card">
@@ -300,7 +309,8 @@
         <ol style="padding-left:18px; display:flex; flex-direction:column; gap:4px;">
           <li>Splits multi-cut videos into clean <strong>0-cut shots</strong> and re-identifies objects across cuts.</li>
           <li>Optionally uses human hands (<code>Video contains hands</code>) both for <strong>skin masking</strong> and as a <strong>universal metric scale ruler</strong> (86 mm palm breadth), or runs purely hand-free for turntable / camera-orbit videos.</li>
-          <li>Harvests 4–6 sharpest, viewpoint-diverse frames per object, identifies each object via <strong>Florence-2 + Gemini Vision</strong>, reconstructs metric 3D meshes (<strong>Hunyuan3D-2mini</strong>, SF3D fallback), and bakes 6-face photographic textures.</li>
+          <li>Discovers all objects across the full video at <strong>1 FPS</strong> via <strong>Gemini Vision (<code>gemini-3.5-flash-lite</code>)</strong> with YouTube oEmbed titles, then tracks every object continuously frame-by-frame (<strong>SAM-2.1 + Optical Flow</strong>).</li>
+          <li>Reconstructs 3D meshes via <strong>Hunyuan3D-2mini</strong> (GPU diffusion), <strong>Gemini 3D CAD (<code>gemini-3.5-flash</code>)</strong>, <strong>Hybrid</strong> (auto-routed per object), or <strong>Compare A/B</strong> (both side-by-side with live switcher), plus 6-face photographic texture baking.</li>
           <li>Provides a headless batch CLI (<code>scripts/opsis_cli.py</code>) for large-scale YouTube-to-3D-Asset extraction.</li>
         </ol>
       </div>
@@ -512,23 +522,55 @@
           liveEl.appendChild(row);
         }
 
-        // 2. Full Object Info Card inside Tab 3 (Object Infos)
+        // 2. Full Object Info Card inside Tab 3 (Objects Infos)
+        const sLow = String(solverLabel || '').toLowerCase();
+        const isGemini3D = sLow.includes('gemini3d');
+        const isHunyuan = sLow.includes('hunyuan');
+        const engineBadgeHtml = isGemini3D
+          ? `<span style="background:#065f46; color:#6ee7b7; border:1px solid #10b981; padding:1px 5px; border-radius:3px; font-size:8.5px; font-weight:700;">Gemini 3D</span>`
+          : (isHunyuan
+            ? `<span style="background:#78350f; color:#fde68a; border:1px solid #f59e0b; padding:1px 5px; border-radius:3px; font-size:8.5px; font-weight:700;">Hunyuan3D</span>`
+            : `<span style="background:#1e293b; color:#cbd5e1; padding:1px 5px; border-radius:3px; font-size:8.5px;">${(o.role || 'object').toUpperCase()}</span>`);
+        const gModel = o.gemini_model || ((currentTrajectory && currentTrajectory.visual_object_id && currentTrajectory.visual_object_id.gemini_model) || 'gemini-3.5-flash-lite');
+        const g3dModel = o.gemini_3d_model || (isGemini3D ? 'gemini-3.5-flash' : null);
+        const geminiLine = g3dModel ? `${gModel} (2D) · ${g3dModel} (3D)` : `${gModel} (2D)`;
+        const vars = o.mesh_variants || {};
+        const hasAB = Boolean(vars.hunyuan3d && vars.gemini3d);
+        const activeObjUrl = (activeMeshVariant === 'hunyuan3d' && vars.hunyuan3d)
+          ? vars.hunyuan3d
+          : ((activeMeshVariant === 'gemini3d' && vars.gemini3d) ? vars.gemini3d : o.obj_url);
+
         const box = document.createElement('div');
         box.style.cssText = 'background:#070b14; border:1px solid #1e293b; border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:4px; font-family:monospace; font-size:10px;';
         box.innerHTML = `
-          <div style="display:flex; justify-content:space-between; border-bottom:1px solid #1e293b; padding-bottom:3px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; border-bottom:1px solid #1e293b; padding-bottom:3px;">
             <span style="color:#22d3ee; font-weight:700;">${o.name || o.object_id}</span>
-            <span style="background:#0891b2; color:#fff; padding:1px 5px; border-radius:3px; font-size:8.5px;">${(o.role || 'object').toUpperCase()}</span>
+            <div style="display:flex; gap:4px; align-items:center;">${engineBadgeHtml}</div>
           </div>
           <div class="meta-row"><span>Frames:</span><span class="meta-val" style="color:#38bdf8;">#${fa} → #${fd} (${o.t_appear_sec ?? 0}s → ${o.t_disappear_sec ?? '?'}s)</span></div>
+          <div class="meta-row"><span>Gemini Flash:</span><span class="meta-val" style="color:#7dd3fc;">${geminiLine}</span></div>
           <div class="meta-row"><span>3D Solver:</span><span class="meta-val" style="color:#a78bfa;">${solverLabel}</span></div>
           <div class="meta-row"><span>Dims:</span><span class="meta-val" style="color:#fbbf24;">${dims}</span></div>
           <div class="meta-row"><span>Weight:</span><span class="meta-val" style="color:#34d399;">${o.mass_g ? o.mass_g + ' g' : '—'}</span></div>
-          ${o.obj_url ? `<div class="meta-row"><span>3D Mesh:</span><a href="${o.obj_url}" download style="color:#38bdf8;">${o.obj_url.split('/').pop()}</a></div>
+          ${hasAB ? `<div style="display:flex; gap:4px; margin-top:2px;">
+            <button class="btn ab-btn" data-variant="hunyuan3d" style="flex:1; justify-content:center; padding:3px; font-size:9px; border-color:#f59e0b; color:#fde68a;">View Hunyuan3D</button>
+            <button class="btn ab-btn" data-variant="gemini3d" style="flex:1; justify-content:center; padding:3px; font-size:9px; border-color:#10b981; color:#6ee7b7;">View Gemini 3D</button>
+          </div>` : ''}
+          ${activeObjUrl ? `<div class="meta-row"><span>3D Mesh:</span><a href="${activeObjUrl}" download style="color:#38bdf8;">${activeObjUrl.split('/').pop()}</a></div>
           <div style="display:flex; justify-content:center; background:#0b1120; border:1px solid #1e293b; border-radius:5px; padding:4px; margin-top:3px;">
-            <canvas class="inline-preview" data-url="${o.obj_url}" width="240" height="148" style="width:240px; height:148px; cursor:grab;"></canvas>
+            <canvas class="inline-preview" data-url="${activeObjUrl}" width="240" height="148" style="width:240px; height:148px; cursor:grab;"></canvas>
           </div>` : ''}
         `;
+        box.querySelectorAll('.ab-btn').forEach(btn => {
+          btn.onclick = () => {
+            activeMeshVariant = btn.dataset.variant;
+            const sel = document.getElementById('selMeshVariant');
+            if (sel) sel.value = activeMeshVariant;
+            renderObjectCards((currentTrajectory && currentTrajectory.scene_objects) || []);
+            load3DObjects();
+            updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+          };
+        });
         el.appendChild(box);
       });
       el.querySelectorAll('.inline-preview').forEach(cv => {
@@ -551,31 +593,42 @@
       if (_inlineItems.length) _startPLoop();
     }
 
+    let activeMeshVariant = 'active';
+
+    function _resolveObjUrlForVariant(o, fallbackUrl) {
+      const vars = (o && o.mesh_variants) || {};
+      if (activeMeshVariant === 'hunyuan3d' && vars.hunyuan3d) return vars.hunyuan3d;
+      if (activeMeshVariant === 'gemini3d' && vars.gemini3d) return vars.gemini3d;
+      return (o && o.obj_url) || fallbackUrl || '';
+    }
+
     function load3DObjects() {
       while (objectsGroup.children.length) objectsGroup.remove(objectsGroup.children[0]);
       primaryGroup = new THREE.Group(); secondaryGroups = [];
       objectsGroup.add(primaryGroup);
+      const scObjs = (currentTrajectory && currentTrajectory.scene_objects) || [];
       const wpName = (currentTrajectory && currentTrajectory.workpiece_name) || (currentClip && currentClip.workpiece) || 'Object 0';
       const wpLbl = create3DLabel(wpName, '#38bdf8'); wpLbl.position.set(0, 52, 0); primaryGroup.add(wpLbl);
       primaryGroup.userData.objIdx = 0;
 
-      if (currentClip && currentClip.obj_url) {
-        const tex = new THREE.TextureLoader().load(currentClip.obj_url.replace(/\.obj$/i, '.png'), () => renderer.render(scene, camera));
-        new THREE.OBJLoader().load(currentClip.obj_url, (obj) => {
+      const p0Url = _resolveObjUrlForVariant(scObjs[0], currentClip ? currentClip.obj_url : '');
+      if (p0Url) {
+        const tex = new THREE.TextureLoader().load(p0Url.replace(/(_hunyuan3d|_gemini3d)?\.obj$/i, '.png'), () => renderer.render(scene, camera));
+        new THREE.OBJLoader().load(p0Url, (obj) => {
           obj.traverse(ch => { if (ch.isMesh) { ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, transparent: true, opacity: 1.0, side: THREE.DoubleSide }); ch.userData.objIdx = 0; } });
           primaryGroup.add(obj);
           const boxH = new THREE.BoxHelper(obj, 0x38bdf8); boxH.visible = false; boxH.userData.isSelBox = true; primaryGroup.add(boxH);
           renderer.render(scene, camera);
         });
       }
-      const scObjs = (currentTrajectory && currentTrajectory.scene_objects) || [];
       for (let i = 1; i < scObjs.length; i++) {
         const o = scObjs[i];
-        if (!o.obj_url) continue;
+        const oUrl = _resolveObjUrlForVariant(o, '');
+        if (!oUrl) continue;
         const g = new THREE.Group(); g.visible = true; g.userData.objIdx = i;
         const sp = create3DLabel(o.name || o.object_id, o.color_hex || '#a78bfa'); sp.position.set(0, 48, 0); g.add(sp);
-        const tex = new THREE.TextureLoader().load(o.obj_url.replace(/\.obj$/i, '.png'), () => renderer.render(scene, camera));
-        new THREE.OBJLoader().load(o.obj_url, (obj) => {
+        const tex = new THREE.TextureLoader().load(oUrl.replace(/(_hunyuan3d|_gemini3d)?\.obj$/i, '.png'), () => renderer.render(scene, camera));
+        new THREE.OBJLoader().load(oUrl, (obj) => {
           obj.traverse(ch => { if (ch.isMesh) { ch.material = new THREE.MeshPhongMaterial({ map: tex, color: 0xffffff, transparent: true, opacity: 1.0, side: THREE.DoubleSide }); ch.userData.objIdx = i; } });
           g.add(obj);
           const boxH = new THREE.BoxHelper(obj, 0x38bdf8); boxH.visible = false; boxH.userData.isSelBox = true; g.add(boxH);
@@ -887,9 +940,25 @@
 
       document.getElementById('lblIdName').textContent = vid.identified_name || c.workpiece || '—';
       document.getElementById('lblIdProv').textContent = vid.provider || '—';
+      const scObjsForUi = (currentTrajectory && currentTrajectory.scene_objects) || c.scene_objects || [];
+      const firstObj = scObjsForUi[0] || {};
+      const solverStr = firstObj.mesh_solver || ((currentTrajectory && currentTrajectory.sota_bricks_used && currentTrajectory.sota_bricks_used.mesh_3d_solver) || '—');
+      const g2d = firstObj.gemini_model || vid.gemini_model || 'gemini-3.5-flash-lite';
+      const g3d = firstObj.gemini_3d_model || (String(solverStr).toLowerCase().includes('gemini3d') ? 'gemini-3.5-flash' : null);
+      document.getElementById('lblGeminiModel').textContent = g3d ? `${g2d} (2D) · ${g3d} (3D)` : `${g2d} (2D)`;
+      document.getElementById('lbl3dEngine').textContent = String(solverStr).toLowerCase().includes('gemini3d')
+        ? `Gemini 3D (${solverStr})`
+        : (String(solverStr).toLowerCase().includes('hunyuan') ? `Hunyuan3D (${solverStr})` : solverStr);
+      const hasAnyAB = scObjsForUi.some(o => o.mesh_variants && o.mesh_variants.hunyuan3d && o.mesh_variants.gemini3d);
+      activeMeshVariant = 'active';
+      const mvBar = document.getElementById('meshVariantBar');
+      const mvSel = document.getElementById('selMeshVariant');
+      if (mvBar) mvBar.style.display = hasAnyAB ? 'inline-flex' : 'none';
+      if (mvSel) mvSel.value = 'active';
+
       document.getElementById('lblDims').textContent = dims.width ? `${dims.width} × ${dims.depth} × ${dims.height} mm` : '—';
       document.getElementById('lblMass').textContent = phys.estimated_mass_g ? `${phys.estimated_mass_g} g` : '—';
-      renderObjectCards((currentTrajectory && currentTrajectory.scene_objects) || c.scene_objects || []);
+      renderObjectCards(scObjsForUi);
       load3DObjects();
       updateFrame(0);
     }
@@ -1008,6 +1077,13 @@
       document.getElementById('chkShowObjects').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
       document.getElementById('chkShowLabels').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
       document.getElementById('chkShowVideoBoxes').addEventListener('change', () => updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1)));
+      const selMV = document.getElementById('selMeshVariant');
+      if (selMV) selMV.addEventListener('change', e => {
+        activeMeshVariant = e.target.value || 'active';
+        renderObjectCards((currentTrajectory && currentTrajectory.scene_objects) || []);
+        load3DObjects();
+        updateFrame(playTime / Math.max(0.1, currentClip ? currentClip.duration_sec : 1));
+      });
       document.getElementById('videoOverlayCanvas').addEventListener('click', e => {
         const cv = e.currentTarget;
         const rect = cv.getBoundingClientRect();

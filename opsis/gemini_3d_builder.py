@@ -206,6 +206,14 @@ def assemble_cad_parts_to_obj(
     return out_obj_path
 
 
+_LAST_GEMINI_3D_MODEL: str = ""
+
+
+def get_last_gemini_3d_model() -> str:
+    """Returns the exact Gemini model version used for the most recent `gemini3d` CAD build."""
+    return _LAST_GEMINI_3D_MODEL or os.environ.get("GEMINI_3D_MODEL", "").strip() or "gemini-3.5-flash"
+
+
 def generate_3d_cad_with_gemini(
     object_name: str,
     target_dims_mm: Sequence[float],
@@ -291,7 +299,9 @@ def generate_3d_cad_with_gemini(
                 if cad_parts:
                     res = assemble_cad_parts_to_obj(cad_parts, target_dims_mm, out_obj_path, max_faces=max_faces)
                     if res and os.path.isfile(res):
-                        print(f"  [3D-PLUGIN:gemini3d] Built clean procedural CAD mesh ({len(cad_parts)} parts) for '{object_name}' -> {os.path.basename(res)}", flush=True)
+                        global _LAST_GEMINI_3D_MODEL
+                        _LAST_GEMINI_3D_MODEL = model_name
+                        print(f"  [3D-PLUGIN:gemini3d/{model_name}] Built clean procedural CAD mesh ({len(cad_parts)} parts) for '{object_name}' -> {os.path.basename(res)}", flush=True)
                         return res
                 break
             except urllib.error.HTTPError as he:

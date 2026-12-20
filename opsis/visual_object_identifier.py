@@ -757,6 +757,7 @@ class VisualObjectIdentifier:
         )
 
         parsed_objs: List[Dict] = []
+        used_model_name: str = ""
         last_err: Optional[Exception] = None
         for model_name in model_candidates:
             gen_cfg: Dict = {"responseMimeType": "application/json", "temperature": 0.1}
@@ -786,6 +787,7 @@ class VisualObjectIdentifier:
                     parsed = json.loads(m_json.group(0) if m_json else txt)
                     parsed_objs = parsed.get("objects") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                     if parsed_objs:
+                        used_model_name = model_name
                         break
                 except urllib.error.HTTPError as he:
                     last_err = he
@@ -871,6 +873,7 @@ class VisualObjectIdentifier:
                         "confirmed_slots": {slot: (f_idx, [x0, y0, x1, y1])},
                         "detections_count": 1,
                         "provider": "gemini_vision_grounded",
+                        "gemini_model": used_model_name or "gemini-3.5-flash-lite",
                     }
                 else:
                     rec = grouped[fam]

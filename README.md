@@ -28,14 +28,20 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
 * **Optional Hands Mode (`--has-hands` vs `--no-hands`) + Semantic Hand Masking**:
   * **Hands ON**: Uses 2D hand landmark convex hulls / **MediaPipe Hands** (`opsis/segmentation_backends.py`) to exclude human hands from object crops, tracks exact `[frame_appear, frame_disappear]` lifecycles, uses the adult palm (`~86 mm`) as a metric ruler, and refines hand-object contact via **EasyHOI / HOLD** priors (`opsis/hoi_contact_refiner.py`).
   * **Hands OFF**: Completely disables hand/skin subtraction so warm-colored rigid objects (wood, cardboard, brass, gold) are preserved intact on turntables or camera walkarounds.
-* **Crisp Foreground Matting & Per-Object Metric Depth**:
-  Combines **Florence-2 + SAM-2 + BiRefNet / RMBG-2.0** (`opsis/segmentation_backends.py`) with multi-keyframe **Apple Depth-Pro** (`estimate_per_object_metric_depths`) to recover camera optics `(fx, fy, cx, cy)` and true per-object metric depth.
+* **Full-Video 1-FPS Gemini Vision Discovery (`gemini-3.5-flash-lite`) + YouTube oEmbed Titles**:
+  Sends the entire shot at **1 frame per second** in a single multimodal Gemini request (with automatic YouTube oEmbed title context and hard-cut detection) to return every distinct physical object's exact brand/model name, per-second `box_2d`, true `[frame_appear, frame_disappear]` presence intervals, and realistic metric dimensions.
+* **Continuous Frame-by-Frame Tracking (`opsis/video_tracker.py` — `SAM-2.1` + Optical Flow)**:
+  Propagates Gemini's confirmed detections continuously across every frame within each cut-free presence interval (with semantic hand exclusion when `--has-hands` is active) to produce synchronized 2D/3D trajectories and clean multi-angle cutouts.
 * **Multi-View Camera-Motion / Object-Rotation Inversion (`VGGT-1B` → `MASt3R` → `OpenCV SfM`)**:
   Harvests 4–6 sharpest, least-occluded viewpoints as an object rotates, recovers relative virtual camera orbit poses (`opsis/multiview_geometry.py`), and drives **pose-aware 6-face photographic texture baking**.
-* **Multi-View VLM Identification + Global Relative Metric Scale Graph**:
-  Composites harvested angles into a **2×2 multi-view contact sheet** for **Gemini Vision / Google Vision** + Web Grounding (`opsis/visual_object_identifier.py`), then jointly solves the metric dimensions of **all co-visible objects** via weighted log-linear least squares (`opsis/metric_scale_graph.py`) combining the hand ruler, web specs, Depth-Pro depths, and co-visible pixel size ratios.
-* **Multi-View 3D Generation (`Hunyuan3D-2mv` → `Hunyuan3D-2mini` → `SF3D` → Tier-2 Silhouette) + MuJoCo Prep**:
-  Feeds real multi-angle views into `Hunyuan3D-2mv` (falling back cleanly to `Hunyuan3D-2mini`, `SF3D/TripoSR`, and sculpted silhouette relief), optimizes topology with **`pyfqmr`** quadric decimation, exports optional **`CoACD`** convex collision hulls for MuJoCo, and grades every asset with an objective **3D Auto-QA** gate (`opsis/mesh_qa.py`).
+* **Global Relative Metric Scale Graph (`opsis/metric_scale_graph.py`)**:
+  Jointly solves the metric dimensions of **all co-visible objects** via weighted log-linear least squares combining Gemini/Web product specs (protected against close-up distortion), Depth-Pro per-object depths, and co-visible pixel size ratios.
+* **4 Selectable 3D Mesh Modes (`hunyuan3d` | `gemini3d` | `hybrid` | `compare`) + MuJoCo Prep**:
+  * **`hunyuan3d`**: `Hunyuan3D-2mv` (≥ 18 GB VRAM) → `Hunyuan3D-2mini` → `SF3D/TripoSR` on clean SAM-2 cutouts.
+  * **`gemini3d`**: Procedural connected `Y-up` CAD via **`gemini-3.5-flash`** (`opsis/gemini_3d_builder.py`, zero GPU, ≤ 16k faces) + 6-face photographic texture bake.
+  * **`hybrid`**: Automatically routes geometric/prismatic objects (boxes, cards, bottles, scales) to **`gemini3d` (`gemini-3.5-flash`)** and organic/complex objects (controllers, consoles, padlocks, kettles) to **`Hunyuan3D`**.
+  * **`compare`**: Generates **both** `*_hunyuan3d.obj` and `*_gemini3d.obj` side-by-side, grades both with **3D Auto-QA** (`opsis/mesh_qa.py`), promotes the winner, and enables live **A/B switching in Opsis Studio**.
+  * All modes run `pyfqmr` decimation (≤ 16,000 triangles), `CoACD` convex hull export (`*_collision.obj`), and persistent **local + Colab stage caching** (`data/clip_cache/` or `MyDrive/Opsis_Clip_Cache`).
 
 ---
 
@@ -43,9 +49,9 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
 
 Opsis Studio provides a lightweight, focused 3-pane web inspector (`http://127.0.0.1:8065`):
 * **Header Bar**: Clip switcher, YouTube source link, global **`Quarantine`** dropdown, and **`? Help & About`**.
-* **Left Pane**: `Video & Objects` (synchronized video + live active objects + 2D bbox overlay) | `Scene Info` (`Video contains hands` + **Camera Optics & Depth Priors**) | **`Object Infos`** (interactive 3-button mouse 3D previews, `3D Solver` provenance, and `[frame_appear, frame_disappear]` ranges).
-* **Center Pane**: Three.js 3D viewport with floating **3D object labels** and double-click camera reset.
-* **Right Pane**: Metric scale & VLM audit + one-click **3D Objects Bundle (`.zip`: `.obj` + `.mtl` + `.png` + metadata)** export.
+* **Left Pane**: `Video & Objects` (synchronized video + live active objects + toggleable 2D bbox overlay) | `Scene Info` (`Hands Detected in Scene`, YouTube link, **Camera Optics & Depth Priors**, Quarantine reasons) | **`Objects Infos`** (interactive 3-button mouse 3D previews, **`Hunyuan3D` / `Gemini 3D`** badges, exact **Gemini Flash model version**, live A/B switcher, and `[frame_appear, frame_disappear]` ranges).
+* **Center Pane**: Three.js 3D viewport with floating **3D object labels**, Raycaster click-to-identify, auto-framed camera distance, and **`A/B Mesh` (`Active` / `Hunyuan3D` / `Gemini 3D`)** toggle when both variants are present.
+* **Right Pane**: Metric scale, **Gemini Model** & **3D Engine** audit + one-click per-shot / all-scenes **3D Objects Bundle (`.zip`)** export.
 
 ### Live Studio Showcase
 

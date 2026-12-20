@@ -830,6 +830,7 @@ def _convert_grounded_dicts_to_tracks(
         tr.vlm_dims_mm = fo.get("estimated_dims_mm")
         tr.vlm_mass_g = fo.get("estimated_mass_g")
         tr.vlm_provider = fo.get("provider", "")
+        tr.gemini_model = fo.get("gemini_model", "")
         c_slots = fo.get("confirmed_slots") or {}
         tr.confirmed_bboxes_by_frame = {int(fi): list(bb_px) for (_s, (fi, bb_px)) in c_slots.items()}
         tr.cut_frames = list(fo.get("cut_frames") or [])
@@ -1084,6 +1085,7 @@ def process_video_shots(
                     vm_i = {
                         "identified_name": tr.label,
                         "provider": "gemini_vision_grounded",
+                        "gemini_model": getattr(tr, "gemini_model", "") or os.environ.get("GEMINI_MODEL", "") or "gemini-3.5-flash-lite",
                         "confidence": 0.90,
                         "estimated_dims_mm": list(tr.vlm_dims_mm),
                         "estimated_mass_g": tr.vlm_mass_g,
@@ -1305,6 +1307,8 @@ def process_video_shots(
                 "material": it["spec"].material,
                 "min_grip_force_n": round(float(it["mass_g"]) * 0.00981 / max(it["spec"].friction_coeff, 0.15) * 1.5, 2),
                 "provider": (it["vm"].get("provider") or "gemini_vision_grounded"),
+                "gemini_model": (it["vm"].get("gemini_model") or getattr(tr, "gemini_model", "") or os.environ.get("GEMINI_MODEL", "") or "gemini-3.5-flash-lite"),
+                "gemini_3d_model": os.environ.get("GEMINI_3D_MODEL", "gemini-3.5-flash") if "gemini3d" in str(it["mesh_solver"]).lower() else None,
                 "confidence": round(float(it["vm"].get("confidence", 0.78)), 3),
                 "obj_url": it["obj_url"] or None,
                 "mesh_solver": it["mesh_solver"],

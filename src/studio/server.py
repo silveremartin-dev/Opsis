@@ -333,7 +333,19 @@ async def api_clip_trajectory(clip_id: str):
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if isinstance(data.get("scene_objects"), list):
-        data["scene_objects"] = _deduplicate_scene_objects(data["scene_objects"])
+        dedup = _deduplicate_scene_objects(data["scene_objects"])
+        for o in dedup:
+            obj_url = o.get("obj_url") or ""
+            if obj_url.lower().endswith(".obj"):
+                base_rel = obj_url[:-4]
+                variants = {}
+                for tag in ("hunyuan3d", "gemini3d"):
+                    cand_rel = f"{base_rel}_{tag}.obj"
+                    if os.path.isfile(os.path.join(REPO_ROOT, cand_rel.lstrip("/"))):
+                        variants[tag] = cand_rel
+                if variants:
+                    o["mesh_variants"] = variants
+        data["scene_objects"] = dedup
     return JSONResponse(content=data)
 
 

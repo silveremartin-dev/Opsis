@@ -11,12 +11,12 @@ Opsis serves both as a **standalone open-source Video-to-3D object scanner** and
 ```mermaid
 flowchart TD
     A["Raw Video Input (YouTube URL or Local MP4)"] --> B["Stage 0: 0-Cut Shot Decomposition (AutomatedVideoSlicer)"]
-    B --> C["Stage 1: Multi-Object Discovery & Semantic Hand Masking (Florence-2 / Object Solver + MediaPipe / BiRefNet)"]
-    C --> D["Stage 2: Per-Object Metric Depth & Multi-View Orbit Inversion (Depth-Pro + VGGT-1B / MASt3R / OpenCV SfM)"]
-    D --> E["Stage 3: Multi-View Contact Sheet VLM ID & Global Relative Metric Scale Graph (Gemini Vision + Web Grounding + Hand Ruler + WLS)"]
-    E --> F["Stage 4: Multi-View 3D Mesh Reconstruction & Pose-Aware 6-Face Baking (Hunyuan3D-2mv / 2mini -> SF3D -> Silhouette + pyfqmr + CoACD)"]
-    F --> G["Stage 5: 6-DoF Trajectory Tracking, EasyHOI/HOLD Contact Refinement & 3D Auto-QA"]
-    G --> H["Stage 6: Cross-Cut Visual + Semantic Re-ID (DINOv2 / HSV-Lab + Scale Consistency)"]
+    B --> C["Stage 1: Full-Video 1-FPS Gemini Vision (gemini-3.5-flash-lite) + YouTube oEmbed Titles"]
+    C --> D["Stage 2: Continuous Frame-by-Frame Tracking (SAM-2.1 + LK Optical Flow) & Per-Object Depth-Pro"]
+    D --> E["Stage 3: Multi-View Orbit Inversion (VGGT-1B / OpenCV SfM) & Global Relative Metric Scale Graph (WLS)"]
+    E --> F["Stage 4: 3D Mesh Reconstruction (Hunyuan3D-2mini/2mv | Gemini 3.5 Flash CAD | Hybrid | Compare A/B) + 6-Face Bake + pyfqmr + CoACD"]
+    F --> G["Stage 5: Visibility-Gated 2D/3D Sync, EasyHOI/HOLD Contact Refinement & 3D Auto-QA"]
+    G --> H["Stage 6: Cross-Cut Visual + Semantic Re-ID (DINOv2 / HSV-Lab) & Persistent Stage Cache"]
     H --> I["Outputs: .obj/.mtl/.png + *_collision.obj + trajectory.json + Studio .zip Bundle -> Praxis"]
 ```
 
@@ -42,13 +42,13 @@ flowchart TD
 | Pipeline Stage | Primary SOTA Brick (GPU) | Secondary Fallback | Universal CPU/Offline Fallback | Module |
 | :--- | :--- | :--- | :--- | :--- |
 | **Shot Slicing** | `AutomatedVideoSlicer` (histogram + SSIM cut detection) | — | Same (CPU) | `src/ingestion/automated_slicer.py` |
-| **Foreground Matting** | `BiRefNet` / `RMBG-2.0` | `rembg` (U2Net/ISNet) | Alpha passthrough | `opsis/segmentation_backends.py` |
+| **1-FPS Object Discovery** | `Gemini Vision` (`gemini-3.5-flash-lite`, 1-call full video + oEmbed title) | `Florence-2-base` (GPU) | OpenCV motion/contour tracker | `opsis/visual_object_identifier.py` |
+| **Continuous Tracking** | `SAM-2.1` (`sam2.1_b`) + Lucas-Kanade Optical Flow | `BiRefNet` / `rembg` + LK | Lucas-Kanade Optical Flow (CPU) | `opsis/video_tracker.py` |
 | **Hand Exclusion** | 2D Hand Landmark Convex Hulls | `MediaPipe Hands` | Dual YCrCb + HSV skin mask (`disabled` if `has_hands=False`) | `opsis/segmentation_backends.py` |
 | **Camera Optics & Depth** | Apple `Depth-Pro` (multi-keyframe per-object depth) | Frame-0 `Depth-Pro` | Standard pinhole intrinsics | `opsis/grounded_sam2_detector.py` |
 | **Multi-View Inversion** | Meta/Oxford `VGGT-1B` | Naver `MASt3R` | OpenCV SIFT/ORB + RANSAC Essential Matrix SfM | `opsis/multiview_geometry.py` |
-| **Visual Identification** | Multi-View 2×2 Contact Sheet → `Gemini Vision` | `Google Vision Web Detection` | `PhysicalSpecResolver` catalog + Wikipedia | `opsis/visual_object_identifier.py` |
-| **Global Metric Scale** | Hand Ruler + Web Spec + Depth-Pro + Co-Visibility WLS Graph | Hand-Ruler Arbitrator | Pinhole + VLM prior | `opsis/metric_scale_graph.py` |
-| **3D Mesh Generation** | `Hunyuan3D-2mv` (native multi-view) → `Hunyuan3D-2mini` | `SF3D` / `TripoSR` (or `TripoSG` / `TRELLIS`) | Tier-2 Sculpted Silhouette 3D Relief | `opsis/object_3d_plugins.py` |
+| **Global Metric Scale** | Protected Gemini/Web Product Specs + Depth-Pro + Co-Visibility WLS Graph | Hand-Ruler Arbitrator | Pinhole + VLM prior | `opsis/metric_scale_graph.py` |
+| **3D Mesh Generation** | `Hunyuan3D-2mv` / `2mini` **OR** `gemini3d` (`gemini-3.5-flash` connected CAD) · `hybrid` · `compare` | `SF3D` / `TripoSR` | `gemini3d` (`gemini-3.5-flash`) → Tier-2 Silhouette | `opsis/object_3d_plugins.py`, `opsis/gemini_3d_builder.py` |
 | **Mesh Optimization** | `pyfqmr` Fast Quadric Decimation + `CoACD` Convex Hulls | NumPy voxel decimation | Same | `opsis/object_mesh_3d_gen.py` |
 | **Texture Baking** | Pose-Aware 6-Face Multi-View UV Atlas | Standard 6-Face UV Atlas | Planar 1:1 UV texture | `opsis/object_solver.py` |
 | **6-DoF & HOI Refinement** | `FoundationPose` + EasyHOI/HOLD Contact-SDF Refiner | `solvePnPRansac` + Pinhole Lifter | Smooth keyframe interpolation | `opsis/object_6dof_tracker.py`, `opsis/hoi_contact_refiner.py` |
