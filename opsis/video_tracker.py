@@ -363,8 +363,14 @@ def track_batch_continuously(
             if candidate_cutouts:
                 candidate_cutouts.sort(key=lambda x: x[1])
                 if len(candidate_cutouts) > max_harvested_views:
-                    bins = np.array_split(candidate_cutouts, max_harvested_views)
-                    selected = [max(b, key=lambda x: x[0]) for b in bins if len(b) > 0]
+                    n_c = len(candidate_cutouts)
+                    selected = []
+                    for b_i in range(max_harvested_views):
+                        s_i = int(round(b_i * n_c / float(max_harvested_views)))
+                        e_i = max(s_i + 1, int(round((b_i + 1) * n_c / float(max_harvested_views))))
+                        chunk = candidate_cutouts[s_i:e_i]
+                        if chunk:
+                            selected.append(max(chunk, key=lambda x: x[0]))
                 else:
                     selected = candidate_cutouts
                 new_views: List[ObjectObservation] = []

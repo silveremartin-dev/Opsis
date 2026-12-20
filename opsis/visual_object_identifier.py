@@ -378,10 +378,10 @@ class VisualObjectIdentifier:
             model_candidates = [
                 m for m in (
                     env_model,
-                    "gemini-2.5-flash",
-                    "gemini-flash-latest",
-                    "gemini-2.5-flash-lite",
+                    "gemini-3.5-flash-lite",
                     "gemini-flash-lite-latest",
+                    "gemini-3.5-flash",
+                    "gemini-flash-latest",
                 )
                 if m
             ]
@@ -726,7 +726,7 @@ class VisualObjectIdentifier:
 
         env_model = os.environ.get("GEMINI_MODEL", "").strip()
         model_candidates = [
-            m for m in (env_model, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite") if m
+            m for m in (env_model, "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-flash-latest") if m
         ]
         bg_ban_terms = (
             "hand", "finger", "thumb", "wrist", "arm", "person", "human", "skin",
