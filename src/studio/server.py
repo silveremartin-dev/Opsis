@@ -339,7 +339,7 @@ async def api_clip_trajectory(clip_id: str):
             if obj_url.lower().endswith(".obj"):
                 base_rel = obj_url[:-4]
                 variants = {}
-                for tag in ("hunyuan3d", "gemini3d"):
+                for tag in ("hunyuan3d", "triposg", "trellis", "sf3d", "gemini3d"):
                     cand_rel = f"{base_rel}_{tag}.obj"
                     if os.path.isfile(os.path.join(REPO_ROOT, cand_rel.lstrip("/"))):
                         variants[tag] = cand_rel

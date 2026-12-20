@@ -535,10 +535,16 @@
         const g3dModel = o.gemini_3d_model || (isGemini3D ? 'gemini-3.5-flash' : null);
         const geminiLine = g3dModel ? `${gModel} (2D) · ${g3dModel} (3D)` : `${gModel} (2D)`;
         const vars = o.mesh_variants || {};
-        const hasAB = Boolean(vars.hunyuan3d && vars.gemini3d);
-        const activeObjUrl = (activeMeshVariant === 'hunyuan3d' && vars.hunyuan3d)
-          ? vars.hunyuan3d
-          : ((activeMeshVariant === 'gemini3d' && vars.gemini3d) ? vars.gemini3d : o.obj_url);
+        const varKeys = Object.keys(vars);
+        const hasAB = varKeys.length >= 2;
+        const activeObjUrl = (activeMeshVariant !== 'active' && vars[activeMeshVariant])
+          ? vars[activeMeshVariant]
+          : o.obj_url;
+        const abButtonsHtml = hasAB
+          ? `<div style="display:flex; flex-wrap:wrap; gap:4px; margin-top:2px;">` + varKeys.map(vk =>
+              `<button class="btn ab-btn" data-variant="${vk}" style="flex:1; min-width:72px; justify-content:center; padding:3px; font-size:9px; border-color:${activeMeshVariant === vk ? '#38bdf8' : '#475569'}; color:${vk === 'gemini3d' ? '#6ee7b7' : '#fde68a'};">${vk}</button>`
+            ).join('') + `</div>`
+          : '';
 
         const box = document.createElement('div');
         box.style.cssText = 'background:#070b14; border:1px solid #1e293b; border-radius:6px; padding:8px; display:flex; flex-direction:column; gap:4px; font-family:monospace; font-size:10px;';
@@ -552,10 +558,7 @@
           <div class="meta-row"><span>3D Solver:</span><span class="meta-val" style="color:#a78bfa;">${solverLabel}</span></div>
           <div class="meta-row"><span>Dims:</span><span class="meta-val" style="color:#fbbf24;">${dims}</span></div>
           <div class="meta-row"><span>Weight:</span><span class="meta-val" style="color:#34d399;">${o.mass_g ? o.mass_g + ' g' : '—'}</span></div>
-          ${hasAB ? `<div style="display:flex; gap:4px; margin-top:2px;">
-            <button class="btn ab-btn" data-variant="hunyuan3d" style="flex:1; justify-content:center; padding:3px; font-size:9px; border-color:#f59e0b; color:#fde68a;">View Hunyuan3D</button>
-            <button class="btn ab-btn" data-variant="gemini3d" style="flex:1; justify-content:center; padding:3px; font-size:9px; border-color:#10b981; color:#6ee7b7;">View Gemini 3D</button>
-          </div>` : ''}
+          ${abButtonsHtml}
           ${activeObjUrl ? `<div class="meta-row"><span>3D Mesh:</span><a href="${activeObjUrl}" download style="color:#38bdf8;">${activeObjUrl.split('/').pop()}</a></div>
           <div style="display:flex; justify-content:center; background:#0b1120; border:1px solid #1e293b; border-radius:5px; padding:4px; margin-top:3px;">
             <canvas class="inline-preview" data-url="${activeObjUrl}" width="240" height="148" style="width:240px; height:148px; cursor:grab;"></canvas>
@@ -597,8 +600,7 @@
 
     function _resolveObjUrlForVariant(o, fallbackUrl) {
       const vars = (o && o.mesh_variants) || {};
-      if (activeMeshVariant === 'hunyuan3d' && vars.hunyuan3d) return vars.hunyuan3d;
-      if (activeMeshVariant === 'gemini3d' && vars.gemini3d) return vars.gemini3d;
+      if (activeMeshVariant !== 'active' && vars[activeMeshVariant]) return vars[activeMeshVariant];
       return (o && o.obj_url) || fallbackUrl || '';
     }
 
@@ -949,12 +951,19 @@
       document.getElementById('lbl3dEngine').textContent = String(solverStr).toLowerCase().includes('gemini3d')
         ? `Gemini 3D (${solverStr})`
         : (String(solverStr).toLowerCase().includes('hunyuan') ? `Hunyuan3D (${solverStr})` : solverStr);
-      const hasAnyAB = scObjsForUi.some(o => o.mesh_variants && o.mesh_variants.hunyuan3d && o.mesh_variants.gemini3d);
+      const allVarTags = new Set();
+      scObjsForUi.forEach(o => { if (o.mesh_variants) Object.keys(o.mesh_variants).forEach(k => allVarTags.add(k)); });
       activeMeshVariant = 'active';
       const mvBar = document.getElementById('meshVariantBar');
       const mvSel = document.getElementById('selMeshVariant');
-      if (mvBar) mvBar.style.display = hasAnyAB ? 'inline-flex' : 'none';
-      if (mvSel) mvSel.value = 'active';
+      if (mvSel) {
+        mvSel.innerHTML = '<option value="active">Active (Winner)</option>';
+        allVarTags.forEach(t => {
+          const opt = document.createElement('option'); opt.value = t; opt.textContent = t; mvSel.appendChild(opt);
+        });
+        mvSel.value = 'active';
+      }
+      if (mvBar) mvBar.style.display = (allVarTags.size >= 2) ? 'inline-flex' : 'none';
 
       document.getElementById('lblDims').textContent = dims.width ? `${dims.width} × ${dims.depth} × ${dims.height} mm` : '—';
       document.getElementById('lblMass').textContent = phys.estimated_mass_g ? `${phys.estimated_mass_g} g` : '—';
