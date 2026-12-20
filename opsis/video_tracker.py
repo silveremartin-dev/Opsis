@@ -278,6 +278,57 @@ def track_batch_continuously(
                     dense_angles.update(_interpolate_dense_angles(seg_ang_sparse))
                 tr.frame_bboxes_norm = dense_norm
                 tr.frame_angles_deg = dense_angles
+                # CRITICAL: Run SAM-2 pixel-exact foreground segmentation on Gemini-confirmed keyframes
+                # so TripoSR / Hunyuan3D / TripoSG receive clean object silhouettes (ZERO background pillow)!
+                if sam_model is not None and sorted_cf:
+                    pick_kfs = (
+                        [sorted_cf[int(round(k * (len(sorted_cf) - 1) / float(max_harvested_views - 1)))] for k in range(max_harvested_views)]
+                        if len(sorted_cf) > max_harvested_views else sorted_cf
+                    )
+                    sam_views: List[ObjectObservation] = []
+                    cap_sam = cv2.VideoCapture(mp4)
+                    for fk in sorted(set(pick_kfs)):
+                        cap_sam.set(cv2.CAP_PROP_POS_FRAMES, int(fk))
+                        ok_s, bgr_s = cap_sam.read()
+                        if not ok_s or bgr_s is None:
+                            continue
+                        b = confirmed_map[fk]
+                        x0, y0, x1, y1 = [int(round(v)) for v in b]
+                        if (x1 - x0) < 16 or (y1 - y0) < 16:
+                            continue
+                        try:
+                            res_s = sam_model.predict(bgr_s, bboxes=[[x0, y0, x1, y1]], verbose=False)
+                            if res_s and res_s[0].masks is not None and len(res_s[0].masks.data) > 0:
+                                m_arr = res_s[0].masks.data[0].cpu().numpy().astype(np.float32)
+                                mask_bin = (cv2.resize(m_arr, (w, h)) > 0.5).astype(np.uint8)
+                                if has_hands:
+                                    hand_m, _ = compute_semantic_hand_mask(bgr_s, has_hands=True)
+                                    mask_bin = np.where(hand_m > 0, 0, mask_bin).astype(np.uint8)
+                                ys, xs = np.where(mask_bin > 0)
+                                if len(xs) >= 100:
+                                    cx0, cx1 = max(0, int(xs.min()) - 4), min(w, int(xs.max()) + 4)
+                                    cy0, cy1 = max(0, int(ys.min()) - 4), min(h, int(ys.max()) + 4)
+                                    if (cx1 - cx0) * (cy1 - cy0) <= 0.92 * float(w * h):
+                                        rgb_c = cv2.cvtColor(bgr_s[cy0:cy1, cx0:cx1], cv2.COLOR_BGR2RGB)
+                                        alpha_c = (mask_bin[cy0:cy1, cx0:cx1] > 0).astype(np.uint8) * 255
+                                        rgba_c = np.dstack([rgb_c, alpha_c])
+                                        sharp = float(cv2.Laplacian(cv2.cvtColor(rgb_c, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var())
+                                        bb_n = (cx0 / float(w), cy0 / float(h), cx1 / float(w), cy1 / float(h))
+                                        sam_views.append(ObjectObservation(
+                                            frame_idx=int(fk), time_sec=round(fk / max(fps, 1.0), 3),
+                                            bbox_norm=bb_n,
+                                            area_norm=round(max(0.001, (bb_n[2] - bb_n[0]) * (bb_n[3] - bb_n[1])), 4),
+                                            aspect_ratio=round((cx1 - cx0) / max(1.0, float(cy1 - cy0)), 3),
+                                            sharpness=round(sharp, 1), hand_overlap=0.0,
+                                            near_hand="RH" if has_hands else "NONE", score=round(sharp, 1),
+                                            crop_rgba=rgba_c,
+                                        ))
+                        except Exception:
+                            pass
+                    cap_sam.release()
+                    if sam_views:
+                        tr.harvested_views = sam_views
+                        tr.observations = list(sam_views)
                 total_tracked_frames += len(dense_norm)
                 total_cutouts += len(tr.harvested_views or [])
                 continue

@@ -266,7 +266,7 @@ def generate_3d_cad_with_gemini(
 
     env_model = os.environ.get("GEMINI_3D_MODEL", "").strip() or os.environ.get("GEMINI_MODEL", "").strip()
     model_candidates = [
-        m for m in (env_model, "gemini-3.5-flash", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-flash-lite-latest") if m
+        m for m in (env_model, "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash") if m
     ]
 
     for model_name in model_candidates:

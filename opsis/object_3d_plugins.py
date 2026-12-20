@@ -555,7 +555,7 @@ def reconstruct_object_3d_multiview(
 
         candidates: List[Dict] = []
         model_runners = [
-            ("hunyuan3d", "Hunyuan3D-2mini", lambda p: _plugin_hunyuan3d(bgr, mask, target_dims_mm, p)),
+            ("hunyuan3d", "Hunyuan3D-2mini", lambda p: _try_hunyuan3d_gpu(bgr, mask, target_dims_mm, p)),
             ("sf3d", "TripoSR / SF3D", lambda p: _plugin_sf3d(bgr, mask, target_dims_mm, p)),
             ("triposg", "TripoSG", lambda p: _plugin_triposg(bgr, mask, target_dims_mm, p)),
             ("gemini3d", "Gemini 3D CAD", lambda p: generate_3d_cad_with_gemini(
@@ -567,7 +567,8 @@ def reconstruct_object_3d_multiview(
             var_path = f"{base_no_ext}_{m_id}.obj"
             try:
                 built = runner(var_path)
-            except Exception:
+            except Exception as run_err:
+                print(f"  [!] ALL-3D runner '{m_id}' failed: {type(run_err).__name__}: {run_err}", flush=True)
                 built = None
             if built and os.path.isfile(built):
                 qa = audit_reconstructed_object_3d(built, target_dims_mm, reference_crop_rgba=best_crop)
