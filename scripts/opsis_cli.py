@@ -1291,25 +1291,87 @@ def process_video_shots(
         primary_tr = st["primary_tr"]
         spec, dims, mass_g, vm = st["spec"], st["dims"], st["mass_g"], st["vm"]
 
-        def _build_dense_track_6dof(tr_obj: Optional[ObjectTrack], z_mm: float) -> Tuple[List[Dict], Dict[int, List[float]], Dict[int, List[float]], Dict[int, List[float]]]:
-            """Builds dense per-frame 6-DoF pose (`pos`, `quat`, `bbox_2d`, `visible`) from continuous tracking."""
+        # Compute ONE coherent metric scene depth plane (`z_scene_mm`) from the primary object's
+        # known physical size vs its median 2D bounding-box span, gently regularized with Depth-Pro.
+        # This prevents noisy monocular per-object depth biases (e.g., 550mm vs 790mm vs 180mm)
+        # from pulling co-planar interacting objects (like a key approaching a padlock) out of phase.
+        z_primary_raw = float(st["per_obj_depths"].get(primary_tr.track_id, z_ref_mm * 0.65)) if primary_tr else float(z_ref_mm * 0.65)
+        z_scene_mm = float(np.clip(z_primary_raw, 220.0, 1100.0))
+        if primary_tr is not None:
+            p_bb = getattr(primary_tr, "frame_bboxes_norm", None) or {}
+            p_spans = [
+                max((b[2] - b[0]) * w, (b[3] - b[1]) * h)
+                for b in p_bb.values()
+                if b and len(b) == 4 and (b[2] - b[0]) > 0.01
+            ]
+            if p_spans and dims:
+                med_span_px = float(np.median(p_spans))
+                real_span_mm = float(max(dims[0], dims[2], 25.0))
+                z_pinhole = float(np.clip(fx * real_span_mm / max(med_span_px, 12.0), 220.0, 1100.0))
+                z_scene_mm = float(0.65 * z_pinhole + 0.35 * z_scene_mm)
+
+        def _build_dense_track_6dof(
+            tr_obj: Optional[ObjectTrack],
+            z_raw_mm: float,
+            ref_bb_map: Optional[Dict[int, List[float]]] = None,
+            ref_pos_map: Optional[Dict[int, List[float]]] = None,
+        ) -> Tuple[List[Dict], Dict[int, List[float]], Dict[int, List[float]], Dict[int, List[float]]]:
+            """
+            Builds camera-consistent per-frame 6-DoF pose (`pos`, `quat`, `bbox_2d`, `visible`):
+              - Anchors base depth to the shared scene depth plane `z_scene_mm` with a small clamped
+                relative Depth-Pro offset (±15%) so co-planar objects stay in the same 3D space.
+              - Modulates per-frame depth smoothly from the object's 2D bbox span ratio (bringing an
+                object closer to the camera moves it closer in 3D).
+              - Converges Z toward the primary object whenever their 2D bboxes overlap/touch so
+                interacting objects (e.g., key entering padlock) meet accurately in 3D.
+            """
             dense_bb = getattr(tr_obj, "frame_bboxes_norm", None) or {}
             dense_ang = getattr(tr_obj, "frame_angles_deg", None) or {}
             if not dense_bb and tr_obj and tr_obj.observations:
                 dense_bb = {int(o.frame_idx): o.bbox_norm for o in tr_obj.observations if o.bbox_norm}
+
+            # Relative depth offset clamped to ±15% of the shared scene depth plane
+            rel_ratio = float(np.clip(z_raw_mm / max(z_primary_raw, 1.0), 0.85, 1.15))
+            z_base_mm = float(z_scene_mm * rel_ratio)
+
+            spans = [
+                max((b[2] - b[0]) * w, (b[3] - b[1]) * h)
+                for b in dense_bb.values()
+                if b and len(b) == 4 and (b[2] - b[0]) > 0.01
+            ]
+            med_span = float(np.median(spans)) if spans else 0.0
+
             pos_map: Dict[int, List[float]] = {}
             quat_map: Dict[int, List[float]] = {}
             bb_map: Dict[int, List[float]] = {}
             traj_list: List[Dict] = []
+            z_smooth = z_base_mm
             for f_i in range(n_frames):
                 bb_n = dense_bb.get(f_i)
                 if bb_n is not None:
                     u_px = 0.5 * (bb_n[0] + bb_n[2]) * w
                     v_px = 0.5 * (bb_n[1] + bb_n[3]) * h
+                    z_target = z_base_mm
+                    if med_span > 12.0:
+                        span_i = max((bb_n[2] - bb_n[0]) * w, (bb_n[3] - bb_n[1]) * h, 12.0)
+                        scale_ratio = float(np.clip(med_span / span_i, 0.72, 1.38))
+                        z_target = z_base_mm * (0.55 + 0.45 * scale_ratio)
+                    # If this secondary object's 2D bbox is close to or overlaps the primary object,
+                    # smoothly pull its Z onto the primary object's depth plane for accurate contact.
+                    if ref_bb_map and ref_pos_map and f_i in ref_bb_map and f_i in ref_pos_map:
+                        rb = ref_bb_map[f_i]
+                        dx_gap = max(0.0, max(bb_n[0] - rb[2], rb[0] - bb_n[2]))
+                        dy_gap = max(0.0, max(bb_n[1] - rb[3], rb[1] - bb_n[3]))
+                        gap_2d = float(np.hypot(dx_gap, dy_gap))
+                        same_table = abs(float(bb_n[3]) - float(rb[3])) < 0.06
+                        if gap_2d < 0.12 or same_table:
+                            pull = 0.85 if gap_2d < 0.04 else (0.55 if gap_2d < 0.12 else 0.65)
+                            z_target = (1.0 - pull) * z_target + pull * float(ref_pos_map[f_i][2])
+                    z_smooth = 0.25 * z_target + 0.75 * z_smooth if pos_map else z_target
                     pos_i = [
-                        round((u_px - cx) * z_mm / max(fx, 1.0), 2),
-                        round(-(v_px - cy) * z_mm / max(fy, 1.0), 2),
-                        round(z_mm, 2),
+                        round((u_px - cx) * z_smooth / max(fx, 1.0), 2),
+                        round(-(v_px - cy) * z_smooth / max(fy, 1.0), 2),
+                        round(z_smooth, 2),
                     ]
                     ang_rad = float(np.radians(dense_ang.get(f_i, 0.0)))
                     quat_i = [0.0, 0.0, round(float(np.sin(0.5 * ang_rad)), 5), round(float(np.cos(0.5 * ang_rad)), 5)]
@@ -1328,8 +1390,13 @@ def process_video_shots(
         primary_bb_map: Dict[int, List[float]] = {}
         for idx_d, it in enumerate(st.get("dedup_items") or []):
             tr = it["track"]
-            z_tr = float(st["per_obj_depths"].get(tr.track_id, z_ref_mm * 0.65))
-            traj_6dof, p_map, q_map, b_map = _build_dense_track_6dof(tr, z_tr)
+            z_tr = float(st["per_obj_depths"].get(tr.track_id, z_scene_mm))
+            traj_6dof, p_map, q_map, b_map = _build_dense_track_6dof(
+                tr,
+                z_tr,
+                ref_bb_map=None if idx_d == 0 else primary_bb_map,
+                ref_pos_map=None if idx_d == 0 else primary_pos_map,
+            )
             if idx_d == 0:
                 primary_pos_map, primary_quat_map, primary_bb_map = p_map, q_map, b_map
             role, fn = infer_role_and_function(it["name"], default_role="workpiece" if idx_d == 0 else "tool")

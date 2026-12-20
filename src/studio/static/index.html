@@ -398,10 +398,10 @@
     let selectedObjectIdx = -1;
 
     function resetCamera() {
-      let cx = 0, cy = 0, cz = 490;
+      let cx = 0, cy = 0, cz = -490;
       if (currentTrajectory && currentTrajectory.frames && currentTrajectory.frames.length) {
         const p = currentTrajectory.frames[0].workpiece_pos;
-        if (p && p.length === 3) { cx = p[0]; cy = p[1]; cz = p[2]; }
+        if (p && p.length === 3) { cx = p[0]; cy = p[1]; cz = -p[2]; }
       }
       let maxDim = 160;
       const d = currentTrajectory && currentTrajectory.workpiece_dims_mm;
@@ -799,7 +799,7 @@
         const st0 = sc0 && sc0.trajectory_6dof ? sc0.trajectory_6dof[idx] : null;
         const vis0 = st0 ? Boolean(st0.visible) : true;
         primaryGroup.visible = showObj && (vis0 || isSel0);
-        primaryGroup.position.set(f.workpiece_pos[0], f.workpiece_pos[1], f.workpiece_pos[2]);
+        primaryGroup.position.set(f.workpiece_pos[0], f.workpiece_pos[1], -f.workpiece_pos[2]);
         if (f.workpiece_quat) primaryGroup.quaternion.set(f.workpiece_quat[0], f.workpiece_quat[1], f.workpiece_quat[2], f.workpiece_quat[3]);
         primaryGroup.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && primaryGroup.visible && (!hasSel || isSel0); });
         _applyGroupHighlight(primaryGroup, isSel0, hasSel);
@@ -810,11 +810,11 @@
         const vis = st ? Boolean(st.visible) : true;
         e.group.visible = showObj && (vis || isSel);
         if (st && st.visible && st.pos) {
-          e.group.position.set(st.pos[0], st.pos[1], st.pos[2]);
+          e.group.position.set(st.pos[0], st.pos[1], -st.pos[2]);
           if (st.quat) e.group.quaternion.set(st.quat[0], st.quat[1], st.quat[2], st.quat[3]);
         } else if (f.workpiece_pos) {
           const offsetX = ((sIdx % 2 === 0) ? 1 : -1) * (135 + 40 * Math.floor(sIdx / 2));
-          e.group.position.set(f.workpiece_pos[0] + offsetX, f.workpiece_pos[1], f.workpiece_pos[2]);
+          e.group.position.set(f.workpiece_pos[0] + offsetX, f.workpiece_pos[1], -f.workpiece_pos[2]);
         }
         e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && e.group.visible && (!hasSel || isSel); });
         _applyGroupHighlight(e.group, isSel, hasSel);
