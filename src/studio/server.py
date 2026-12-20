@@ -334,17 +334,47 @@ async def api_clip_trajectory(clip_id: str):
         data = json.load(f)
     if isinstance(data.get("scene_objects"), list):
         dedup = _deduplicate_scene_objects(data["scene_objects"])
+        label_map = {
+            "hunyuan3d": "Hunyuan3D-2mini",
+            "sf3d": "TripoSR / SF3D",
+            "triposg": "TripoSG",
+            "trellis": "TRELLIS",
+            "gemini3d": "Gemini 3D CAD",
+        }
         for o in dedup:
             obj_url = o.get("obj_url") or ""
             if obj_url.lower().endswith(".obj"):
                 base_rel = obj_url[:-4]
                 variants = {}
-                for tag in ("hunyuan3d", "triposg", "trellis", "sf3d", "gemini3d"):
+                scored_by_id = {
+                    str(v.get("id")): dict(v)
+                    for v in (o.get("mesh_variants_scored") or [])
+                    if isinstance(v, dict) and v.get("id")
+                }
+                for tag in ("hunyuan3d", "sf3d", "triposg", "trellis", "gemini3d"):
                     cand_rel = f"{base_rel}_{tag}.obj"
                     if os.path.isfile(os.path.join(REPO_ROOT, cand_rel.lstrip("/"))):
                         variants[tag] = cand_rel
+                        if tag not in scored_by_id:
+                            scored_by_id[tag] = {
+                                "id": tag,
+                                "label": label_map.get(tag, tag),
+                                "url": cand_rel,
+                                "score": None,
+                            }
                 if variants:
                     o["mesh_variants"] = variants
+                    scored_list = list(scored_by_id.values())
+                    # Keep best-scored first (None scores at end, preferring hunyuan3d over gemini3d on tie)
+                    scored_list.sort(
+                        key=lambda x: (
+                            x.get("score") is not None,
+                            float(x.get("score") or 0.0),
+                            1 if x.get("id") == "hunyuan3d" else 0,
+                        ),
+                        reverse=True,
+                    )
+                    o["mesh_variants_scored"] = scored_list
         data["scene_objects"] = dedup
     return JSONResponse(content=data)
 

@@ -1188,10 +1188,10 @@ def process_video_shots(
             })
             print(f"  [ID+SCALE] {cid}: " + ", ".join(f"{it['name']} ({it['dims']} mm)" for it in dedup_items), flush=True)
 
-    # ── PASS 6 (GPU Model 5 — Hunyuan3D-2mini/2mv, Gemini 3.5 Flash CAD, Hybrid, or Compare across ALL objects in 1 PASS!) ──
-    if (use_gpu or object_3d_plugin in ("gemini3d", "hybrid", "compare")) and states:
+    # ── PASS 6 (GPU Model 5 — Run all_models / Hunyuan3D / Gemini 3D across ALL objects in 1 PASS!) ──
+    if (use_gpu or object_3d_plugin in ("gemini3d", "hybrid", "compare", "all_models")) and states:
         print(f"[BATCH PASS 6/7] Single-pass 3D Reconstruction ({object_3d_plugin}) for ALL primary & secondary objects...", flush=True)
-        from opsis.object_3d_plugins import reconstruct_object_3d_multiview
+        from opsis.object_3d_plugins import get_last_variant_scores, reconstruct_object_3d_multiview
         for st in states:
             cid = st["clip_id"]
             for idx_d, it in enumerate((st.get("dedup_items") or [])[:4]):
@@ -1230,6 +1230,7 @@ def process_video_shots(
                         mv_tag = st["primary_mv_geom_obj"].backend if (is_primary and st["primary_mv_geom_obj"]) else "sam2"
                         it["mesh_solver"] = f"{it['mesh_solver']} + {mv_tag} 6-Face Bake ({len(it['crops'])} views)"
                         it["obj_url"] = rel_url
+                        it["mesh_variants_scored"] = get_last_variant_scores(out_obj_p)
                         it["collision_obj_path"] = export_coacd_collision_parts(out_obj_p)
                         _save_cached_3d_mesh(cid, cache_dir, suffix=mesh_suffix)
                         if is_primary:
@@ -1311,6 +1312,7 @@ def process_video_shots(
                 "gemini_3d_model": os.environ.get("GEMINI_3D_MODEL", "gemini-3.5-flash") if "gemini3d" in str(it["mesh_solver"]).lower() else None,
                 "confidence": round(float(it["vm"].get("confidence", 0.78)), 3),
                 "obj_url": it["obj_url"] or None,
+                "mesh_variants_scored": it.get("mesh_variants_scored") or [],
                 "mesh_solver": it["mesh_solver"],
                 "color_hex": it["color_hex"],
                 "intervals": getattr(tr, "intervals", []),

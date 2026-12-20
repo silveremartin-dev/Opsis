@@ -512,6 +512,14 @@ def _prefers_procedural_cad(object_name: str) -> bool:
     return any(kw in q for kw in cad_keywords)
 
 
+_LAST_VARIANT_SCORES: Dict[str, List[Dict]] = {}
+
+
+def get_last_variant_scores(out_obj_path: str) -> List[Dict]:
+    """Returns per-model `{id, label, url, score}` scores from the most recent `all_models` run."""
+    return list(_LAST_VARIANT_SCORES.get(os.path.abspath(out_obj_path), []))
+
+
 def reconstruct_object_3d_multiview(
     crops_rgba: List[np.ndarray],
     target_dims_mm: List[float],
@@ -522,16 +530,74 @@ def reconstruct_object_3d_multiview(
 ) -> Tuple[Optional[str], str]:
     """
     Full cascading multi-view 3D reconstruction entry point:
+      - `all_models`: Runs ALL available 3D generators (`Hunyuan3D-2mini`, `TripoSR/SF3D`,
+        `TripoSG`, `Gemini 3D CAD`) on the cleanest Gemini-selected frame, grades every
+        model with 3D Auto-QA, saves per-model `.obj` + scores, and promotes the best one.
       - `gemini3d`: 100% Gemini 3.5 Flash Procedural 3D CAD (<=16k faces, .obj + .mtl, zero GPU)
-      - `hybrid`: Routes prismatic/geometric objects to `gemini3d` (Gemini 3.5 Flash CAD) and
-        organic/ergonomic objects to `Hunyuan3D-2mini/2mv` (with `gemini3d` fallback)
-      - `compare`: Runs BOTH `Hunyuan3D` and `gemini3d` side-by-side (`*_hunyuan3d.obj` &
-        `*_gemini3d.obj`), audits both with 3D Auto-QA, and promotes the winner to `out_obj_path`
+      - `hybrid`: Routes prismatic/geometric objects to `gemini3d` and organic objects to `Hunyuan3D`
+      - `compare`: Runs BOTH `Hunyuan3D` and `gemini3d` side-by-side and promotes the winner
       - `hunyuan3d` / `auto`: `Hunyuan3D-2mv` (if >=18GB VRAM) -> `Hunyuan3D-2mini` -> `SF3D` -> `gemini3d` -> Tier-2 Silhouette
     """
     valid = [c for c in (crops_rgba or []) if c is not None and getattr(c, "ndim", 0) == 3]
     if not valid:
         return None, "failed"
+
+    if plugin_mode == "all_models":
+        import shutil
+        from opsis.mesh_qa import audit_reconstructed_object_3d
+        from opsis.gemini_3d_builder import generate_3d_cad_with_gemini
+
+        base_no_ext = out_obj_path[:-4] if out_obj_path.lower().endswith(".obj") else out_obj_path
+        best_crop = _select_cleanest_crop_for_3d(valid)
+        bgr = cv2.cvtColor(best_crop[:, :, :3], cv2.COLOR_RGB2BGR)
+        mask = (best_crop[:, :, 3] > 127).astype(np.uint8) * 255 if best_crop.shape[2] == 4 else np.full(bgr.shape[:2], 255, dtype=np.uint8)
+        is_prismatic = _prefers_procedural_cad(object_name)
+
+        candidates: List[Dict] = []
+        model_runners = [
+            ("hunyuan3d", "Hunyuan3D-2mini", lambda p: _plugin_hunyuan3d(bgr, mask, target_dims_mm, p)),
+            ("sf3d", "TripoSR / SF3D", lambda p: _plugin_sf3d(bgr, mask, target_dims_mm, p)),
+            ("triposg", "TripoSG", lambda p: _plugin_triposg(bgr, mask, target_dims_mm, p)),
+            ("gemini3d", "Gemini 3D CAD", lambda p: generate_3d_cad_with_gemini(
+                object_name=object_name or "Rigid Object", target_dims_mm=target_dims_mm,
+                out_obj_path=p, crops_rgba=valid, max_faces=16000,
+            )),
+        ]
+        for m_id, m_label, runner in model_runners:
+            var_path = f"{base_no_ext}_{m_id}.obj"
+            try:
+                built = runner(var_path)
+            except Exception:
+                built = None
+            if built and os.path.isfile(built):
+                qa = audit_reconstructed_object_3d(built, target_dims_mm, reference_crop_rgba=best_crop)
+                raw_score = float(qa.get("filter_score", 0.5))
+                # Calibrate ranking score so blocky CAD doesn't unfairly beat organic GPU diffusion meshes
+                rank_score = raw_score if (is_prismatic or m_id != "gemini3d") else max(0.0, raw_score - 0.14)
+                candidates.append({
+                    "id": m_id,
+                    "label": m_label,
+                    "path": built,
+                    "url": f"/data/models/{os.path.basename(built)}",
+                    "score": round(raw_score, 3),
+                    "rank_score": round(rank_score, 3),
+                })
+
+        if candidates:
+            candidates.sort(key=lambda d: d["rank_score"], reverse=True)
+            _LAST_VARIANT_SCORES[os.path.abspath(out_obj_path)] = [
+                {"id": c["id"], "label": c["label"], "url": c["url"], "score": c["score"]}
+                for c in candidates
+            ]
+            win = candidates[0]
+            shutil.copy2(win["path"], out_obj_path)
+            for ext in (".mtl", ".png"):
+                src_e = win["path"][:-4] + ext
+                if os.path.isfile(src_e):
+                    shutil.copy2(src_e, out_obj_path[:-4] + ext)
+            summary = ", ".join(f"{c['id']}={c['score']:.2f}" for c in candidates)
+            print(f"  [ALL-3D] '{object_name}' -> winner={win['label']} ({summary})", flush=True)
+            return out_obj_path, f"{win['label']} ({summary})"
 
     if plugin_mode == "compare":
         import shutil
