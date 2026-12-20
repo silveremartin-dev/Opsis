@@ -1191,7 +1191,10 @@ def process_video_shots(
     # ── PASS 6 (GPU Model 5 — Run all_models / Hunyuan3D / Gemini 3D across ALL objects in 1 PASS!) ──
     if (use_gpu or object_3d_plugin in ("gemini3d", "hybrid", "compare", "all_models")) and states:
         print(f"[BATCH PASS 6/7] Single-pass 3D Reconstruction ({object_3d_plugin}) for ALL primary & secondary objects...", flush=True)
-        from opsis.object_3d_plugins import get_last_variant_scores, reconstruct_object_3d_multiview
+        from opsis.object_3d_plugins import get_last_variant_scores, reconstruct_batch_all_models, reconstruct_object_3d_multiview
+
+        # Gather all pending reconstruction jobs across all clips first
+        pending_jobs: List[Dict] = []
         for st in states:
             cid = st["clip_id"]
             for idx_d, it in enumerate((st.get("dedup_items") or [])[:4]):
@@ -1210,12 +1213,38 @@ def process_video_shots(
                         continue
                 if not it["crops"]:
                     continue
-                try:
-                    ordered_crops = (
-                        order_crops_for_six_face_baking(it["crops"], st["primary_mv_geom_obj"])
-                        if (is_primary and st["primary_mv_geom_obj"] is not None) else it["crops"]
-                    )
-                    valid_ordered = [c for c in ordered_crops if c is not None] or it["crops"]
+                ordered_crops = (
+                    order_crops_for_six_face_baking(it["crops"], st["primary_mv_geom_obj"])
+                    if (is_primary and st["primary_mv_geom_obj"] is not None) else it["crops"]
+                )
+                valid_ordered = [c for c in ordered_crops if c is not None] or it["crops"]
+                pending_jobs.append({
+                    "st": st,
+                    "cid": cid,
+                    "it": it,
+                    "is_primary": is_primary,
+                    "mesh_suffix": mesh_suffix,
+                    "out_obj_path": out_obj_p,
+                    "rel_url": rel_url,
+                    "crops_rgba": valid_ordered,
+                    "target_dims_mm": it["dims"],
+                    "object_name": it["name"],
+                })
+
+        # In `all_models` mode, run MODEL-BY-MODEL across all objects so only ONE GPU model
+        # occupies CPU/GPU RAM at a time (prevents Colab 12.7 GB CPU RAM SIGKILL OOM!).
+        batch_results: Dict[str, Tuple[Optional[str], str]] = {}
+        if object_3d_plugin == "all_models" and pending_jobs:
+            batch_results = reconstruct_batch_all_models(pending_jobs)
+
+        for job in pending_jobs:
+            st, cid, it = job["st"], job["cid"], job["it"]
+            is_primary, mesh_suffix = job["is_primary"], job["mesh_suffix"]
+            out_obj_p, rel_url, valid_ordered = job["out_obj_path"], job["rel_url"], job["crops_rgba"]
+            try:
+                if object_3d_plugin == "all_models":
+                    built_obj, backend_used = batch_results.get(out_obj_p, (None, "failed"))
+                else:
                     built_obj, backend_used = reconstruct_object_3d_multiview(
                         crops_rgba=valid_ordered,
                         target_dims_mm=it["dims"],
@@ -1224,21 +1253,21 @@ def process_video_shots(
                         plugin_mode=object_3d_plugin,
                         allow_silhouette_fallback=True,
                     )
-                    it["mesh_solver"] = backend_used or object_3d_plugin
-                    if built_obj and os.path.isfile(out_obj_p):
-                        bake_multiview_texture_onto_obj(out_obj_p, valid_ordered, it["dims"], out_obj_path=out_obj_p)
-                        mv_tag = st["primary_mv_geom_obj"].backend if (is_primary and st["primary_mv_geom_obj"]) else "sam2"
-                        it["mesh_solver"] = f"{it['mesh_solver']} + {mv_tag} 6-Face Bake ({len(it['crops'])} views)"
-                        it["obj_url"] = rel_url
-                        it["mesh_variants_scored"] = get_last_variant_scores(out_obj_p)
-                        it["collision_obj_path"] = export_coacd_collision_parts(out_obj_p)
-                        _save_cached_3d_mesh(cid, cache_dir, suffix=mesh_suffix)
-                        if is_primary:
-                            st["obj_url_out"] = rel_url
-                            st["mesh_solver_used"] = it["mesh_solver"]
-                            st["collision_obj_path"] = it["collision_obj_path"]
-                except Exception as e:
-                    print(f"  [!] 3D reconstruction failed for {cid}/{it['name']}: {e}", flush=True)
+                it["mesh_solver"] = backend_used or object_3d_plugin
+                if built_obj and os.path.isfile(out_obj_p):
+                    bake_multiview_texture_onto_obj(out_obj_p, valid_ordered, it["dims"], out_obj_path=out_obj_p)
+                    mv_tag = st["primary_mv_geom_obj"].backend if (is_primary and st["primary_mv_geom_obj"]) else "sam2"
+                    it["mesh_solver"] = f"{it['mesh_solver']} + {mv_tag} 6-Face Bake ({len(it['crops'])} views)"
+                    it["obj_url"] = rel_url
+                    it["mesh_variants_scored"] = get_last_variant_scores(out_obj_p)
+                    it["collision_obj_path"] = export_coacd_collision_parts(out_obj_p)
+                    _save_cached_3d_mesh(cid, cache_dir, suffix=mesh_suffix)
+                    if is_primary:
+                        st["obj_url_out"] = rel_url
+                        st["mesh_solver_used"] = it["mesh_solver"]
+                        st["collision_obj_path"] = it["collision_obj_path"]
+            except Exception as e:
+                print(f"  [!] 3D reconstruction failed for {cid}/{it['name']}: {e}", flush=True)
         try:
             from opsis.object_3d_plugins import get_plugin_failure_summary
             _fails = get_plugin_failure_summary()

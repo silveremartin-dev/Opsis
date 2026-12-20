@@ -36,9 +36,9 @@ _SF3D_FAILED = False
 
 
 def unload_3d_plugins() -> None:
-    """Releases all cached 3D generator pipelines (Hunyuan3D-2mv/2mini, SF3D, TripoSG) from GPU/CPU RAM."""
-    global _HY3D_MV_PIPE, _SF3D_MODEL, _TRIPOSG_PIPE
-    for name in ("_HY3D_MV_PIPE", "_SF3D_MODEL", "_TRIPOSG_PIPE"):
+    """Releases all cached 3D generator pipelines (Hunyuan3D, SF3D, TripoSG, TRELLIS, InstantMesh) from GPU & CPU RAM."""
+    global _HY3D_MV_PIPE, _SF3D_MODEL, _TRIPOSG_PIPE, _TRELLIS_PIPE, _INSTANTMESH_PIPE
+    for name in ("_HY3D_MV_PIPE", "_SF3D_MODEL", "_TRIPOSG_PIPE", "_TRELLIS_PIPE", "_INSTANTMESH_PIPE"):
         if globals().get(name) is not None:
             globals()[name] = None
     try:
@@ -286,10 +286,6 @@ def _plugin_triposg(
             raise RuntimeError(f"Unexpected TripoSG output type: {type(out).__name__}")
         print(f"  [OK] TripoSG 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
-        try:
-            _TRIPOSG_PIPE.to("cpu")
-        except Exception:
-            pass
         _free_gpu_memory()
         return res
     except Exception as e:
@@ -367,10 +363,6 @@ def _plugin_sf3d(
 
         print(f"  [OK] {_SF3D_BACKEND.upper()} 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
-        try:
-            _SF3D_MODEL.to("cpu")
-        except Exception:
-            pass
         _free_gpu_memory()
         return res
     except Exception as e:
@@ -401,6 +393,7 @@ def _plugin_trellis(
             return None
         os.environ.setdefault("SPCONV_ALGO", "native")
         os.environ.setdefault("ATTN_BACKEND", "sdpa")
+        os.environ.setdefault("SPARSE_ATTN_BACKEND", "sdpa")
         _ensure_repo_on_syspath("/content/TRELLIS")
         from PIL import Image
         from trellis.pipelines import TrellisImageTo3DPipeline
@@ -430,10 +423,6 @@ def _plugin_trellis(
         mesh_out = outputs["mesh"][0].to_trimesh()
         print(f"  [OK] TRELLIS 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
-        try:
-            _TRELLIS_PIPE.cpu()
-        except Exception:
-            pass
         _free_gpu_memory()
         return res
     except Exception as e:
@@ -522,9 +511,12 @@ def _plugin_instantmesh(
                 )
                 lrm = instantiate_from_config(cfg.model_config)
                 ckpt_p = hf_hub_download("TencentARC/InstantMesh", "instant_mesh_large.ckpt")
-                sd = torch.load(ckpt_p, map_location="cpu", weights_only=False)["state_dict"]
-                sd = {k[14:]: v for k, v in sd.items() if k.startswith("lrm_generator.")}
+                ckpt_raw = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+                sd = {k[14:]: v for k, v in ckpt_raw["state_dict"].items() if k.startswith("lrm_generator.")}
+                del ckpt_raw
                 lrm.load_state_dict(sd, strict=True)
+                del sd
+                gc.collect()
                 lrm = lrm.eval()
                 _INSTANTMESH_PIPE = (mv_pipe, lrm)
 
@@ -775,6 +767,129 @@ _LAST_VARIANT_SCORES: Dict[str, List[Dict]] = {}
 def get_last_variant_scores(out_obj_path: str) -> List[Dict]:
     """Returns per-model `{id, label, url, score}` scores from the most recent `all_models` run."""
     return list(_LAST_VARIANT_SCORES.get(os.path.abspath(out_obj_path), []))
+
+
+def reconstruct_batch_all_models(jobs: List[Dict]) -> Dict[str, Tuple[Optional[str], str]]:
+    """
+    Memory-safe MODEL-BY-MODEL `all_models` 3D reconstruction across an entire batch of objects.
+    Loads ONE heavy GPU 3D model at a time, runs it on all objects, and completely frees BOTH
+    CPU RAM and GPU VRAM (`unload_3d_plugins()`) before loading the next model — preventing
+    Colab 12.7 GB CPU RAM SIGKILL OOM while keeping zero model reloads.
+    Each job dict must contain: `crops_rgba`, `target_dims_mm`, `out_obj_path`, `object_name`.
+    """
+    import shutil
+    from opsis.mesh_qa import audit_reconstructed_object_3d
+    from opsis.gemini_3d_builder import generate_3d_cad_with_gemini
+    from opsis.object_mesh_3d_gen import build_sculpted_textured_obj
+
+    prepared = []
+    for job in jobs:
+        valid = [c for c in (job.get("crops_rgba") or []) if c is not None and getattr(c, "ndim", 0) == 3]
+        if not valid:
+            continue
+        best_crop = _select_cleanest_crop_for_3d(valid)
+        bgr = cv2.cvtColor(best_crop[:, :, :3], cv2.COLOR_RGB2BGR)
+        mask = (
+            (best_crop[:, :, 3] > 127).astype(np.uint8) * 255
+            if best_crop.shape[2] == 4
+            else np.full(bgr.shape[:2], 255, dtype=np.uint8)
+        )
+        out_p = job["out_obj_path"]
+        base_no_ext = out_p[:-4] if out_p.lower().endswith(".obj") else out_p
+        prepared.append({
+            "out_obj_path": out_p,
+            "base_no_ext": base_no_ext,
+            "object_name": job.get("object_name") or "",
+            "target_dims_mm": job["target_dims_mm"],
+            "valid": valid,
+            "best_crop": best_crop,
+            "bgr": bgr,
+            "mask": mask,
+            "is_prismatic": _prefers_procedural_cad(job.get("object_name") or ""),
+            "candidates": [],
+        })
+
+    if not prepared:
+        return {}
+
+    model_stages = [
+        ("hunyuan3d", "Hunyuan3D-2mv / 2mini", True, lambda it, p: (
+            _try_hunyuan3d_mv_gpu(it["valid"], it["target_dims_mm"], p)
+            or _try_hunyuan3d_gpu(it["bgr"], it["mask"], it["target_dims_mm"], p)
+        )),
+        ("sf3d", "TripoSR / SF3D", True, lambda it, p: _plugin_sf3d(it["bgr"], it["mask"], it["target_dims_mm"], p)),
+        ("triposg", "TripoSG", True, lambda it, p: _plugin_triposg(it["bgr"], it["mask"], it["target_dims_mm"], p)),
+        ("instantmesh", "InstantMesh (EasyHOI)", True, lambda it, p: _plugin_instantmesh(it["bgr"], it["mask"], it["target_dims_mm"], p)),
+        ("trellis", "TRELLIS (Multi-View)", True, lambda it, p: _plugin_trellis(it["bgr"], it["mask"], it["target_dims_mm"], p, crops_rgba=it["valid"])),
+        ("gemini3d", "Gemini 3D CAD (Multi-View)", False, lambda it, p: generate_3d_cad_with_gemini(
+            object_name=it["object_name"] or "Rigid Object",
+            target_dims_mm=it["target_dims_mm"],
+            out_obj_path=p,
+            crops_rgba=it["valid"],
+            max_faces=16000,
+        )),
+        ("silhouette", "Sculpted Silhouette", False, lambda it, p: build_sculpted_textured_obj(
+            bgr_frame=it["bgr"],
+            obj_mask=it["mask"],
+            target_dims_mm=it["target_dims_mm"],
+            out_obj_path=p,
+            object_name=it["object_name"],
+            use_generative_3d=False,
+        )),
+    ]
+
+    for m_idx, (m_id, m_label, is_gpu_heavy, runner) in enumerate(model_stages, start=1):
+        print(f"  [ALL-3D STAGE {m_idx}/{len(model_stages)}] Running {m_label} across {len(prepared)} object(s)...", flush=True)
+        for it in prepared:
+            var_path = f"{it['base_no_ext']}_{m_id}.obj"
+            try:
+                built = runner(it, var_path)
+            except Exception as run_err:
+                print(f"  [!] ALL-3D runner '{m_id}' failed on '{it['object_name']}': {type(run_err).__name__}: {run_err}", flush=True)
+                built = None
+            if built and os.path.isfile(built):
+                qa = audit_reconstructed_object_3d(built, it["target_dims_mm"], reference_crop_rgba=it["best_crop"])
+                raw_score = float(qa.get("filter_score", 0.5))
+                if m_id == "silhouette":
+                    rank_score = max(0.0, raw_score - 0.18)
+                elif m_id == "gemini3d" and not it["is_prismatic"]:
+                    rank_score = max(0.0, raw_score - 0.14)
+                else:
+                    rank_score = raw_score
+                it["candidates"].append({
+                    "id": m_id,
+                    "label": m_label,
+                    "path": built,
+                    "url": f"/data/models/{os.path.basename(built)}",
+                    "score": round(raw_score, 3),
+                    "rank_score": round(rank_score, 3),
+                })
+        # Immediately free GPU VRAM & CPU RAM before loading the next heavy 3D model!
+        if is_gpu_heavy:
+            unload_3d_plugins()
+
+    results_map: Dict[str, Tuple[Optional[str], str]] = {}
+    for it in prepared:
+        out_p = it["out_obj_path"]
+        cands = it["candidates"]
+        if cands:
+            cands.sort(key=lambda d: d["rank_score"], reverse=True)
+            _LAST_VARIANT_SCORES[os.path.abspath(out_p)] = [
+                {"id": c["id"], "label": c["label"], "url": c["url"], "score": c["score"]}
+                for c in cands
+            ]
+            win = cands[0]
+            shutil.copy2(win["path"], out_p)
+            for ext in (".mtl", ".png"):
+                src_e = win["path"][:-4] + ext
+                if os.path.isfile(src_e):
+                    shutil.copy2(src_e, out_p[:-4] + ext)
+            summary = ", ".join(f"{c['id']}={c['score']:.2f}" for c in cands)
+            print(f"  [ALL-3D] '{it['object_name']}' -> winner={win['label']} ({summary})", flush=True)
+            results_map[out_p] = (out_p, f"{win['label']} ({summary})")
+        else:
+            results_map[out_p] = (None, "failed")
+    return results_map
 
 
 def reconstruct_object_3d_multiview(
