@@ -230,10 +230,58 @@ def track_batch_continuously(
             continue
         avail_frames = sorted(gray_cache.keys())
 
-        for tr in tracks[:5]:
+        for tr in tracks[:8]:
             seed_bb = getattr(tr, "best_bbox", None)
             if not seed_bb or len(seed_bb) != 4:
                 continue
+            # Fast, cut-safe path when Gemini 1-FPS already provided dense per-second confirmed detections!
+            confirmed_map = getattr(tr, "confirmed_bboxes_by_frame", None) or {}
+            intervals = getattr(tr, "intervals", None) or []
+            if confirmed_map and intervals:
+                dense_norm: Dict[int, Tuple[float, float, float, float]] = {}
+                dense_angles: Dict[int, float] = {}
+                sorted_cf = sorted(confirmed_map.keys())
+                for iv in intervals:
+                    f_in = max(0, int(iv.get("frame_in", 0)))
+                    f_out = min(n_frames - 1, int(iv.get("frame_out", n_frames - 1)))
+                    seg_keys = [f for f in sorted_cf if f_in <= f <= f_out]
+                    if not seg_keys:
+                        continue
+                    seg_sparse: Dict[int, Tuple[float, float, float, float]] = {}
+                    for fk in seg_keys:
+                        b = confirmed_map[fk]
+                        seg_sparse[fk] = (
+                            max(0.0, float(b[0]) / float(w)),
+                            max(0.0, float(b[1]) / float(h)),
+                            min(1.0, float(b[2]) / float(w)),
+                            min(1.0, float(b[3]) / float(h)),
+                        )
+                    # Hold boundary boxes gently to [f_in, first] and [last, f_out] within this interval only
+                    seg_sparse.setdefault(f_in, seg_sparse[seg_keys[0]])
+                    seg_sparse.setdefault(f_out, seg_sparse[seg_keys[-1]])
+                    seg_dense = _interpolate_dense_bboxes(seg_sparse, n_frames)
+                    dense_norm.update(seg_dense)
+                    # Estimate gentle cumulative rotation across confirmed keyframes via LK optical flow
+                    ang_acc = 0.0
+                    seg_ang_sparse: Dict[int, float] = {seg_keys[0]: 0.0}
+                    for idx_k in range(len(seg_keys) - 1):
+                        f0_k, f1_k = seg_keys[idx_k], seg_keys[idx_k + 1]
+                        g0 = gray_cache.get(min(avail_frames, key=lambda x: abs(x - f0_k)))
+                        g1 = gray_cache.get(min(avail_frames, key=lambda x: abs(x - f1_k)))
+                        if g0 is not None and g1 is not None:
+                            _, d_ang, ok_lk = _estimate_affine_step_lk(g0, g1, tuple(float(v) for v in confirmed_map[f0_k]), w, h)
+                            if ok_lk:
+                                ang_acc += d_ang
+                        seg_ang_sparse[f1_k] = ang_acc
+                    seg_ang_sparse.setdefault(f_in, 0.0)
+                    seg_ang_sparse.setdefault(f_out, ang_acc)
+                    dense_angles.update(_interpolate_dense_angles(seg_ang_sparse))
+                tr.frame_bboxes_norm = dense_norm
+                tr.frame_angles_deg = dense_angles
+                total_tracked_frames += len(dense_norm)
+                total_cutouts += len(tr.harvested_views or [])
+                continue
+
             seed_f = int(np.clip(getattr(tr, "best_frame_idx", tr.frame_appear), 0, n_frames - 1))
             # Snap seed_f to closest available frame
             seed_idx_pos = min(range(len(avail_frames)), key=lambda k: abs(avail_frames[k] - seed_f))

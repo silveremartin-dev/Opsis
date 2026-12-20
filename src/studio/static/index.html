@@ -666,31 +666,29 @@
       const fallbackPalette = ['#38bdf8', '#a78bfa', '#f59e0b', '#34d399', '#f472b6'];
 
       scObjs.forEach((o, i) => {
+        const traj = o.trajectory_6dof || [];
+        const st = traj[idx];
         const fa = o.frame_appear ?? 0;
         const fd = o.frame_disappear ?? ((currentTrajectory.frames.length || 1) - 1);
-        const active = (idx >= fa && idx <= fd);
+        const active = st ? Boolean(st.visible) : (idx >= fa && idx <= fd);
         const isSel = (selectedObjectIdx === i);
-        if (!active && !isSel) return;
+        if (!active) return;
 
         // Strictly use REAL 2D observations or real metric 3D projections — never invent fake offset boxes
         let bb = null;
-        if (i === 0) {
+        if (st && st.visible && Array.isArray(st.bbox_2d) && st.bbox_2d.length === 4) {
+          bb = st.bbox_2d.map(Number);
+        } else if (i === 0) {
           bb = _bboxFromObbOrRect(f.wp_bbox_2d)
             || _projectPosDimsToNorm2D(f.workpiece_pos, o.dims_mm || currentTrajectory.workpiece_dims_mm, intr);
-        } else {
-          const traj = o.trajectory_6dof || [];
-          const st = traj[idx];
-          if (st && st.visible && Array.isArray(st.bbox_2d) && st.bbox_2d.length === 4) {
-            bb = st.bbox_2d.map(Number);
-          } else if (st && st.visible && st.pos) {
-            bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
-          } else if (Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
-            const vw = videoPlayer.videoWidth || 1280, vh = videoPlayer.videoHeight || 720;
-            const normNeeded = o.best_bbox.some(v => v > 1.5);
-            bb = normNeeded
-              ? [o.best_bbox[0] / vw, o.best_bbox[1] / vh, o.best_bbox[2] / vw, o.best_bbox[3] / vh]
-              : o.best_bbox;
-          }
+        } else if (st && st.visible && st.pos) {
+          bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
+        } else if (!traj.length && Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
+          const vw = videoPlayer.videoWidth || 1280, vh = videoPlayer.videoHeight || 720;
+          const normNeeded = o.best_bbox.some(v => v > 1.5);
+          bb = normNeeded
+            ? [o.best_bbox[0] / vw, o.best_bbox[1] / vh, o.best_bbox[2] / vw, o.best_bbox[3] / vh]
+            : o.best_bbox;
         }
         if (!bb) return;
 
@@ -732,17 +730,20 @@
 
       if (primaryGroup && f.workpiece_pos) {
         const isSel0 = (selectedObjectIdx === 0);
-        primaryGroup.visible = showObj;
+        const sc0 = (currentTrajectory.scene_objects && currentTrajectory.scene_objects[0]) || null;
+        const st0 = sc0 && sc0.trajectory_6dof ? sc0.trajectory_6dof[idx] : null;
+        const vis0 = st0 ? Boolean(st0.visible) : true;
+        primaryGroup.visible = showObj && (vis0 || isSel0);
         primaryGroup.position.set(f.workpiece_pos[0], f.workpiece_pos[1], f.workpiece_pos[2]);
         if (f.workpiece_quat) primaryGroup.quaternion.set(f.workpiece_quat[0], f.workpiece_quat[1], f.workpiece_quat[2], f.workpiece_quat[3]);
-        primaryGroup.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && (!hasSel || isSel0); });
+        primaryGroup.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && primaryGroup.visible && (!hasSel || isSel0); });
         _applyGroupHighlight(primaryGroup, isSel0, hasSel);
       }
       secondaryGroups.forEach((e, sIdx) => {
         const isSel = (selectedObjectIdx === e.objIdx);
         const st = e.traj[idx];
-        // Show ALL identified objects by default when none is clicked; highlight the clicked object when one is selected
-        e.group.visible = showObj;
+        const vis = st ? Boolean(st.visible) : true;
+        e.group.visible = showObj && (vis || isSel);
         if (st && st.visible && st.pos) {
           e.group.position.set(st.pos[0], st.pos[1], st.pos[2]);
           if (st.quat) e.group.quaternion.set(st.quat[0], st.quat[1], st.quat[2], st.quat[3]);
@@ -750,7 +751,7 @@
           const offsetX = ((sIdx % 2 === 0) ? 1 : -1) * (135 + 40 * Math.floor(sIdx / 2));
           e.group.position.set(f.workpiece_pos[0] + offsetX, f.workpiece_pos[1], f.workpiece_pos[2]);
         }
-        e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && (!hasSel || isSel); });
+        e.group.children.forEach(c => { if (c.userData.isLabel) c.visible = showLbl && e.group.visible && (!hasSel || isSel); });
         _applyGroupHighlight(e.group, isSel, hasSel);
       });
       // Draw synchronized multi-object 2D bounding boxes on video

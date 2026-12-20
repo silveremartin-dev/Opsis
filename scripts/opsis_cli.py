@@ -600,6 +600,10 @@ def _filter_spurious_grounded_objects(
         bb = fo.get("best_bbox")
         if not bb or len(bb) != 4:
             continue
+        # Trust Gemini-1FPS explicit semantic detections directly (only apply crude geometric/skin heuristics to Florence-2)
+        if fo.get("provider") == "gemini_vision_grounded":
+            kept.append(fo)
+            continue
         x0, y0, x1, y1 = [float(v) for v in bb]
         bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
         area_frac = (bw * bh) / img_area
@@ -607,8 +611,9 @@ def _filter_spurious_grounded_objects(
             continue
         if bw >= 0.82 * w and y0 <= 0.02 * h and y1 <= 0.68 * h:
             continue
-        # Reject skin/wrist-dominated false positives when hands are present
-        if has_hands and fo.get("crop_jpeg"):
+        # Reject skin/wrist-dominated false positives ONLY on non-Gemini fallbacks (Gemini already excludes hands/skin,
+        # and YCrCb skin heuristic can false-positive on warm-lit/wooden/beige objects or close-up handheld controllers)
+        if has_hands and fo.get("provider") != "gemini_vision_grounded" and fo.get("crop_jpeg"):
             try:
                 bgr_c = cv2.imdecode(np.frombuffer(fo["crop_jpeg"], dtype=np.uint8), cv2.IMREAD_COLOR)
                 if bgr_c is not None and bgr_c.size > 0:
@@ -619,14 +624,19 @@ def _filter_spurious_grounded_objects(
                 pass
         kept.append(fo)
 
-    # Suppress nested sub-box fragments (>= 72% contained inside a larger box of the same/generic type)
+    # Suppress nested sub-box fragments ONLY when both belong to the SAME semantic family
+    # (never suppress a distinct object like a DualSense Edge controller or knife in front of its packaging box!)
     final: List[Dict] = []
-    distinct_tool_terms = ("knife", "key", "blade", "cylinder", "wrench", "screwdriver", "gear", "pick", "coin", "pen")
+    generic_frag_terms = ("fragment", "corner", "section", "object")
     for i, a in enumerate(kept):
+        if a.get("provider") == "gemini_vision_grounded":
+            final.append(a)
+            continue
         ax0, ay0, ax1, ay1 = [float(v) for v in a["best_bbox"]]
         area_a = max(1.0, (ax1 - ax0) * (ay1 - ay0))
         lbl_a = str(a.get("label") or "").lower()
-        is_distinct_small = any(t in lbl_a for t in distinct_tool_terms)
+        fam_a = _semantic_object_family(lbl_a)
+        is_generic_frag = any(t in lbl_a.split() for t in generic_frag_terms)
         nested_dup = False
         for j, b in enumerate(kept):
             if i == j:
@@ -635,10 +645,13 @@ def _filter_spurious_grounded_objects(
             area_b = max(1.0, (bx1 - bx0) * (by1 - by0))
             if area_b <= area_a * 1.15:
                 continue
+            fam_b = _semantic_object_family(str(b.get("label") or "").lower())
+            if fam_a != fam_b and not is_generic_frag:
+                continue
             ix0, iy0 = max(ax0, bx0), max(ay0, by0)
             ix1, iy1 = min(ax1, bx1), min(ay1, by1)
             inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
-            if (inter / area_a) >= 0.72 and not is_distinct_small:
+            if (inter / area_a) >= 0.78:
                 nested_dup = True
                 break
         if not nested_dup:
@@ -719,6 +732,9 @@ def _convert_grounded_dicts_to_tracks(
         tr.vlm_dims_mm = fo.get("estimated_dims_mm")
         tr.vlm_mass_g = fo.get("estimated_mass_g")
         tr.vlm_provider = fo.get("provider", "")
+        c_slots = fo.get("confirmed_slots") or {}
+        tr.confirmed_bboxes_by_frame = {int(fi): list(bb_px) for (_s, (fi, bb_px)) in c_slots.items()}
+        tr.cut_frames = list(fo.get("cut_frames") or [])
         tracks.append(tr)
     return tracks
 
@@ -883,9 +899,9 @@ def process_video_shots(
         discovery_backend = "gemini_vision_grounded"
         g_ident = VisualObjectIdentifier()
         if g_ident.gemini_api_key:
-            g_objs = g_ident.discover_scene_objects_gemini_vision(mp4, video_title_context=video_ctx, num_keyframes=5)
+            g_objs = g_ident.discover_scene_objects_gemini_vision(mp4, video_title_context=video_ctx, sample_fps=1.0)
             if g_objs:
-                tracks = _convert_grounded_dicts_to_tracks(g_objs, w, h, fps, has_hands, max_objects=6)
+                tracks = _convert_grounded_dicts_to_tracks(g_objs, w, h, fps, has_hands, max_objects=8)
         if not tracks and use_gpu:
             discovery_backend = "florence2_first"
             tracks, _ = _discover_tracks_florence2_first(mp4, w, h, fps, dur_sec, has_hands=has_hands, max_objects=6)

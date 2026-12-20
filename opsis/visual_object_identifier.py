@@ -663,17 +663,21 @@ class VisualObjectIdentifier:
         self,
         video_path: str,
         video_title_context: str = "",
-        num_keyframes: int = 4,
+        num_keyframes: int = 0,
+        sample_fps: float = 1.0,
+        max_frames: int = 40,
     ) -> List[Dict]:
         """
-        Gemini-First Multi-Frame Grounded Object Discovery (1 API call per clip):
-        Samples `num_keyframes` full video frames across the clip and sends ALL of
-        them in ONE single multimodal Gemini Vision request (with `video_title_context`
-        and automatic HTTP 429/503 backoff) so Gemini has full temporal context across
-        the clip while cutting API requests by 4-5x.
+        Gemini-First Full-Video 1-FPS Grounded Object Discovery (1 API call per clip):
+        Samples the ENTIRE video at `sample_fps` (default 1 frame per second, up to
+        `max_frames`) and sends ALL frames chronologically in ONE single multimodal
+        Gemini Vision request (with `video_title_context` and HTTP 429/503 backoff).
 
-        Returns deduplicated object dicts with per-frame `box_2d` detections ready to
-        prompt continuous frame-by-frame SAM-2 video tracking and 3D reconstruction.
+        Gemini returns:
+          - Every distinct physical object in the video (`name`, `dims_mm`, `mass_g`, `role`),
+          - Exact per-second `box_2d` `[ymin, xmin, ymax, xmax]` ONLY on the seconds
+            where each object is actually visible (yielding true presence `[frame_in, frame_out]`
+            intervals and clean, cut-aware `(X, Y)` trajectories).
         """
         if not self.gemini_api_key or not os.path.isfile(video_path):
             return []
@@ -683,20 +687,36 @@ class VisualObjectIdentifier:
             return []
         fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-        n_kf = max(1, min(5, int(num_keyframes)))
-        fracs = np.linspace(0.06, 0.92, num=n_kf).tolist() if n_kf > 1 else [0.5]
-        sample_indices = sorted({min(total_frames - 1, max(0, int(round(f * (total_frames - 1))))) for f in fracs})
+        dur_sec = total_frames / max(fps, 1.0)
+        if num_keyframes and num_keyframes > 0:
+            n_kf = max(1, min(max_frames, int(num_keyframes)))
+        else:
+            n_kf = max(2, min(max_frames, int(round(dur_sec * sample_fps)) + 1))
+        step_f = max(1, int(round((total_frames - 1) / max(1, n_kf - 1)))) if n_kf > 1 else total_frames
+        sample_indices = sorted({min(total_frames - 1, int(round(k * (total_frames - 1) / max(1, n_kf - 1)))) for k in range(n_kf)})
 
         frames_data: List[Tuple[int, np.ndarray, str]] = []
+        cut_slots: set = set()
+        prev_hist = None
         for slot, f_idx in enumerate(sample_indices):
             cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 continue
             h, w = bgr.shape[:2]
-            scale = min(1.0, 768.0 / max(w, 1))
+            # Fast HSV histogram jump detector to flag hard scene cuts between consecutive seconds
+            hsv_s = cv2.cvtColor(cv2.resize(bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+            hist = cv2.calcHist([hsv_s], [0, 1], None, [16, 16], [0, 180, 0, 256])
+            cv2.normalize(hist, hist)
+            if prev_hist is not None:
+                corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
+                if corr < 0.42:
+                    cut_slots.add(slot)
+            prev_hist = hist
+
+            scale = min(1.0, 576.0 / max(w, 1))
             send_bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
-            ok_enc, buf = cv2.imencode(".jpg", send_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            ok_enc, buf = cv2.imencode(".jpg", send_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
             if not ok_enc:
                 continue
             frames_data.append((f_idx, bgr, base64.b64encode(buf.tobytes()).decode("ascii")))
@@ -707,21 +727,24 @@ class VisualObjectIdentifier:
         ctx_line = f"Video title / context: '{video_title_context}'. Use this context when identifying exact brands and models.\n" if video_title_context else ""
         prompt = (
             f"{ctx_line}"
-            f"You are given {len(frames_data)} chronological frames (frame_slot 0..{len(frames_data)-1}) from ONE continuous video shot.\n"
-            "Detect ALL distinct rigid physical objects visible across the shot (do NOT include hands, fingers, wrists, arms, person, table/desk, towel, or background).\n"
-            "CRITICAL: Separate distinct physical objects even when adjacent or resting in front of each other (e.g. a pocket knife in front of its packaging box = 2 separate objects; a game controller and its box = 2 separate objects; a lock and its key/tool = 2 separate objects).\n"
-            "Return ONLY valid JSON with key 'objects': a list of up to 6 distinct objects, each with:\n"
+            f"You are given {len(frames_data)} chronological frames (frame_slot 0..{len(frames_data)-1}, ~1 fps) covering the ENTIRE video.\n"
+            "Detect ALL distinct rigid physical objects visible across the video (do NOT include hands, fingers, wrists, arms, person, table/desk, towel, or background).\n"
+            "CRITICAL RULES:\n"
+            "1. Separate distinct physical objects even when adjacent or overlapping (e.g. a controller AND its packaging box = 2 separate objects; a pocket knife in front of its box = 2 separate objects; a lock AND a screwdriver/key = separate objects).\n"
+            "2. For EACH object, list detections ONLY for the exact frame_slots where that object is actually visible in the image (do NOT include frame_slots where it is absent or after a scene cut where it disappears).\n"
+            "3. Keep box_2d TIGHT around the object itself (excluding empty table/background).\n"
+            "Return ONLY valid JSON with key 'objects': a list of up to 8 distinct objects, each with:\n"
             "- name: exact brand/model if recognizable, else concise descriptive name\n"
             "- dims_mm: [width_mm, depth_mm, height_mm] realistic real-world dimensions in millimeters\n"
             "- mass_g: realistic weight in grams\n"
             "- role: 'workpiece' | 'container' | 'tool' | 'accessory'\n"
             "- is_manipulated: boolean (true if held or actively manipulated in any frame)\n"
-            "- detections: list of {frame_slot: int, box_2d: [ymin, xmin, ymax, xmax]} (integers scaled 0..1000) for EVERY frame_slot where this object is visible."
+            "- detections: list of {frame_slot: int, box_2d: [ymin, xmin, ymax, xmax]} (integers scaled 0..1000)."
         )
 
         parts: List[Dict] = [{"text": prompt}]
         for slot, (f_idx, _bgr, jpg_b64) in enumerate(frames_data):
-            parts.append({"text": f"frame_slot={slot} (t={f_idx / max(fps, 1.0):.1f}s):"})
+            parts.append({"text": f"slot={slot} (t={f_idx / max(fps, 1.0):.1f}s):"})
             parts.append({"inline_data": {"mime_type": "image/jpeg", "data": jpg_b64}})
 
         env_model = os.environ.get("GEMINI_MODEL", "").strip()
@@ -751,7 +774,7 @@ class VisualObjectIdentifier:
             for attempt in range(3):
                 try:
                     req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 40.0)) as resp:
+                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 65.0)) as resp:
                         body = json.loads(resp.read().decode("utf-8"))
                     txt = (
                         (body.get("candidates") or [{}])[0]
@@ -780,7 +803,7 @@ class VisualObjectIdentifier:
 
         if not parsed_objs and last_err is not None:
             err_msg = re.sub(r"key=[^&\s]+", "key=***", str(last_err))
-            print(f"  [!] Gemini Vision multi-frame discovery failed ({type(last_err).__name__}: {err_msg[:160]})", flush=True)
+            print(f"  [!] Gemini Vision 1-fps discovery failed ({type(last_err).__name__}: {err_msg[:160]})", flush=True)
             return []
 
         grouped: Dict[str, Dict] = {}
@@ -796,7 +819,6 @@ class VisualObjectIdentifier:
             if any(re.search(rf"\b{re.escape(bt)}\b", low_name) for bt in bg_ban_terms):
                 continue
 
-            # Support both new multi-frame `detections` list and legacy single `box_2d`
             dets = item.get("detections")
             if not isinstance(dets, list) or not dets:
                 bb_single = item.get("box_2d")
@@ -821,7 +843,7 @@ class VisualObjectIdentifier:
                 bw, bh = (x1 - x0), (y1 - y0)
                 if bw < 20 or bh < 20:
                     continue
-                if (bw * bh) > 0.88 * float(w * h):
+                if (bw * bh) > 0.97 * float(w * h):
                     continue
                 if bw >= 0.82 * w and y0 <= int(0.02 * h) and y1 <= int(0.68 * h):
                     continue
@@ -845,7 +867,8 @@ class VisualObjectIdentifier:
                         "best_frame_idx": f_idx,
                         "best_bbox": [x0, y0, x1, y1],
                         "crop_jpeg": crop_jpeg,
-                        "multi_angle_crops": [{"frame_idx": f_idx, "crop_jpeg": crop_jpeg, "bbox": [x0, y0, x1, y1]}],
+                        "multi_angle_crops": [{"frame_idx": f_idx, "slot": slot, "crop_jpeg": crop_jpeg, "bbox": [x0, y0, x1, y1]}],
+                        "confirmed_slots": {slot: (f_idx, [x0, y0, x1, y1])},
                         "detections_count": 1,
                         "provider": "gemini_vision_grounded",
                     }
@@ -855,8 +878,8 @@ class VisualObjectIdentifier:
                     rec["frame_disappear"] = max(rec["frame_disappear"], f_idx)
                     rec["is_manipulated"] = bool(rec["is_manipulated"] or item.get("is_manipulated", False))
                     rec["detections_count"] += 1
-                    if len(rec["multi_angle_crops"]) < 6:
-                        rec["multi_angle_crops"].append({"frame_idx": f_idx, "crop_jpeg": crop_jpeg, "bbox": [x0, y0, x1, y1]})
+                    rec["confirmed_slots"][slot] = (f_idx, [x0, y0, x1, y1])
+                    rec["multi_angle_crops"].append({"frame_idx": f_idx, "slot": slot, "crop_jpeg": crop_jpeg, "bbox": [x0, y0, x1, y1]})
                     if area > rec["best_area"]:
                         rec["best_area"] = area
                         rec["best_frame_idx"] = f_idx
@@ -866,17 +889,45 @@ class VisualObjectIdentifier:
                             rec["label"] = name
 
         out = sorted(grouped.values(), key=lambda d: (not d["is_manipulated"], -d["detections_count"], -d["best_area"]))
+        half_step = max(1, step_f // 2)
         for rec in out:
-            fa, fd = rec["frame_appear"], rec["frame_disappear"]
-            pad = max(1, total_frames // max(2 * len(frames_data), 2))
-            rec["frame_appear"] = max(0, fa - pad)
-            rec["frame_disappear"] = min(total_frames - 1, fd + pad)
-            rec["intervals"] = [{
-                "frame_in": rec["frame_appear"],
-                "frame_out": rec["frame_disappear"],
-                "t_in": round(rec["frame_appear"] / max(fps, 1.0), 2),
-                "t_out": round(rec["frame_disappear"] / max(fps, 1.0), 2),
-            }]
+            c_slots = sorted(rec["confirmed_slots"].keys())
+            # Build exact contiguous presence intervals, splitting on gaps (> 1 slot) or hard scene cuts!
+            intervals = []
+            if c_slots:
+                seg_start = c_slots[0]
+                seg_prev = c_slots[0]
+                for s in c_slots[1:]:
+                    if (s - seg_prev) > 1 or s in cut_slots:
+                        f_in = max(0, rec["confirmed_slots"][seg_start][0] - half_step)
+                        f_out = min(total_frames - 1, rec["confirmed_slots"][seg_prev][0] + half_step)
+                        intervals.append({
+                            "frame_in": f_in, "frame_out": f_out,
+                            "t_in": round(f_in / max(fps, 1.0), 2), "t_out": round(f_out / max(fps, 1.0), 2),
+                        })
+                        seg_start = s
+                    seg_prev = s
+                f_in = max(0, rec["confirmed_slots"][seg_start][0] - half_step)
+                f_out = min(total_frames - 1, rec["confirmed_slots"][seg_prev][0] + half_step)
+                intervals.append({
+                    "frame_in": f_in, "frame_out": f_out,
+                    "t_in": round(f_in / max(fps, 1.0), 2), "t_out": round(f_out / max(fps, 1.0), 2),
+                })
+            rec["intervals"] = intervals
+            if intervals:
+                rec["frame_appear"] = intervals[0]["frame_in"]
+                rec["frame_disappear"] = intervals[-1]["frame_out"]
+            # Subsample up to 6 diverse Gemini-confirmed crops for 3D reconstruction & texture baking
+            all_mc = rec["multi_angle_crops"]
+            if len(all_mc) > 6:
+                picks = [all_mc[int(round(k * (len(all_mc) - 1) / 5.0))] for k in range(6)]
+                rec["multi_angle_crops"] = picks
+            rec["cut_frames"] = sorted(frames_data[cs][0] for cs in cut_slots if cs < len(frames_data))
+
         if out:
-            print(f"  [Gemini-Grounded] 1-call multi-frame discovered {len(out)} object(s) across {len(frames_data)} frames: " + ", ".join(d["label"] for d in out), flush=True)
+            print(
+                f"  [Gemini-1FPS] 1-call full-video ({len(frames_data)} frames, {len(cut_slots)} cut(s)) discovered {len(out)} object(s): "
+                + ", ".join(f"{d['label']}[{d['detections_count']}s]" for d in out),
+                flush=True,
+            )
         return out
