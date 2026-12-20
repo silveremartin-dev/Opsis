@@ -752,13 +752,15 @@ def _select_cleanest_crop_for_3d(crops_rgba: List[np.ndarray]) -> np.ndarray:
 
 def _prefers_procedural_cad(object_name: str) -> bool:
     """Routes clean geometric/prismatic objects to Gemini 3.5 Flash CAD in `hybrid` mode."""
+    import re
     q = (object_name or "").lower()
     cad_keywords = (
         "box", "packaging", "carton", "sleeve", "case", "container", "card", "manual",
         "brochure", "book", "scale", "jar", "bottle", "spray", "can", "wd-40", "cube",
         "rubik", "deck", "keyboard", "tray", "tablet", "phone",
     )
-    return any(kw in q for kw in cad_keywords)
+    # Use word-boundary matching so e.g. 'can' never matches 'american'!
+    return any(re.search(rf"\b{re.escape(kw)}\b", q) for kw in cad_keywords)
 
 
 _LAST_VARIANT_SCORES: Dict[str, List[Dict]] = {}
