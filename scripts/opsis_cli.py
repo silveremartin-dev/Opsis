@@ -910,21 +910,11 @@ def process_video_shots(
     if use_gpu:
         unload_florence2()
 
-    # ── PASS 2 (GPU Model 2 — SAM-2.1 pixel-exact cutouts, loaded ONCE -> unload; BiRefNet fallback) ──
-    if use_gpu and states:
-        print(f"[BATCH PASS 2/7] SAM-2.1 pixel-exact object segmentation across {len(states)} clip(s)...", flush=True)
-        seg_used = _segment_tracks_with_sam2_batch(states, has_hands=has_hands)
-        if seg_used == "fallback":
-            for st in states:
-                for tr in (st["tracks"] or [])[:4]:
-                    if tr.harvested_views and tr.harvested_views[0].crop_rgba is not None:
-                        tr.harvested_views[0].crop_rgba, st["seg_backend"] = refine_object_cutout_rgba(
-                            tr.harvested_views[0].crop_rgba, use_gpu=True
-                        )
-            unload_segmentation_models()
-        else:
-            for st in states:
-                st["seg_backend"] = seg_used
+    # ── PASS 2 (GPU Model 2 — Continuous Frame-by-Frame SAM-2.1 Video + LK Optical Flow Tracker) ──
+    if states:
+        print(f"[BATCH PASS 2/7] Continuous frame-by-frame tracking ({'SAM-2.1 Video + LK' if use_gpu else 'LK Optical Flow'}) across {len(states)} clip(s)...", flush=True)
+        from opsis.video_tracker import track_batch_continuously
+        track_batch_continuously(states, has_hands=has_hands, use_gpu=use_gpu)
 
     # ── PASS 3 (GPU Model 3 — Depth-Pro, loaded ONCE for all clips) ──
     if use_gpu and states:
@@ -1135,9 +1125,47 @@ def process_video_shots(
         primary_tr = st["primary_tr"]
         spec, dims, mass_g, vm = st["spec"], st["dims"], st["mass_g"], st["vm"]
 
+        def _build_dense_track_6dof(tr_obj: Optional[ObjectTrack], z_mm: float) -> Tuple[List[Dict], Dict[int, List[float]], Dict[int, List[float]], Dict[int, List[float]]]:
+            """Builds dense per-frame 6-DoF pose (`pos`, `quat`, `bbox_2d`, `visible`) from continuous tracking."""
+            dense_bb = getattr(tr_obj, "frame_bboxes_norm", None) or {}
+            dense_ang = getattr(tr_obj, "frame_angles_deg", None) or {}
+            if not dense_bb and tr_obj and tr_obj.observations:
+                dense_bb = {int(o.frame_idx): o.bbox_norm for o in tr_obj.observations if o.bbox_norm}
+            pos_map: Dict[int, List[float]] = {}
+            quat_map: Dict[int, List[float]] = {}
+            bb_map: Dict[int, List[float]] = {}
+            traj_list: List[Dict] = []
+            for f_i in range(n_frames):
+                bb_n = dense_bb.get(f_i)
+                if bb_n is not None:
+                    u_px = 0.5 * (bb_n[0] + bb_n[2]) * w
+                    v_px = 0.5 * (bb_n[1] + bb_n[3]) * h
+                    pos_i = [
+                        round((u_px - cx) * z_mm / max(fx, 1.0), 2),
+                        round(-(v_px - cy) * z_mm / max(fy, 1.0), 2),
+                        round(z_mm, 2),
+                    ]
+                    ang_rad = float(np.radians(dense_ang.get(f_i, 0.0)))
+                    quat_i = [0.0, 0.0, round(float(np.sin(0.5 * ang_rad)), 5), round(float(np.cos(0.5 * ang_rad)), 5)]
+                    bb_list = [round(float(bb_n[0]), 4), round(float(bb_n[1]), 4), round(float(bb_n[2]), 4), round(float(bb_n[3]), 4)]
+                    pos_map[f_i] = pos_i
+                    quat_map[f_i] = quat_i
+                    bb_map[f_i] = bb_list
+                    traj_list.append({"pos": pos_i, "quat": quat_i, "bbox_2d": bb_list, "visible": True})
+                else:
+                    traj_list.append({"visible": False})
+            return traj_list, pos_map, quat_map, bb_map
+
         scene_objects_full = []
+        primary_pos_map: Dict[int, List[float]] = {}
+        primary_quat_map: Dict[int, List[float]] = {}
+        primary_bb_map: Dict[int, List[float]] = {}
         for idx_d, it in enumerate(st.get("dedup_items") or []):
             tr = it["track"]
+            z_tr = float(st["per_obj_depths"].get(tr.track_id, z_ref_mm * 0.65))
+            traj_6dof, p_map, q_map, b_map = _build_dense_track_6dof(tr, z_tr)
+            if idx_d == 0:
+                primary_pos_map, primary_quat_map, primary_bb_map = p_map, q_map, b_map
             role, fn = infer_role_and_function(it["name"], default_role="workpiece" if idx_d == 0 else "tool")
             scene_objects_full.append({
                 "object_id": f"obj_{idx_d}",
@@ -1153,7 +1181,7 @@ def process_video_shots(
                 "dims_mm": [round(float(v), 1) for v in it["dims"]],
                 "material": it["spec"].material,
                 "min_grip_force_n": round(float(it["mass_g"]) * 0.00981 / max(it["spec"].friction_coeff, 0.15) * 1.5, 2),
-                "provider": (it["vm"].get("provider") or "florence2+gemini_vision"),
+                "provider": (it["vm"].get("provider") or "gemini_vision_grounded"),
                 "confidence": round(float(it["vm"].get("confidence", 0.78)), 3),
                 "obj_url": it["obj_url"] or None,
                 "mesh_solver": it["mesh_solver"],
@@ -1162,38 +1190,39 @@ def process_video_shots(
                 "multi_angle_count": len(it["crops"]),
                 "best_bbox": getattr(tr, "best_bbox", None),
                 "best_frame_idx": int(getattr(tr, "best_frame_idx", tr.frame_appear)),
-                "trajectory_6dof": [],
+                "trajectory_6dof": traj_6dof,
             })
 
         z_obj_mm = float(st["per_obj_depths"].get(primary_tr.track_id, z_ref_mm * 0.65)) if primary_tr else float(z_ref_mm * 0.65)
-        kf_pos: Dict[int, List[float]] = {}
-        if primary_tr and primary_tr.observations:
-            for obs in primary_tr.observations:
-                u_px = 0.5 * (obs.bbox_norm[0] + obs.bbox_norm[2]) * w
-                v_px = 0.5 * (obs.bbox_norm[1] + obs.bbox_norm[3]) * h
-                kf_pos[int(obs.frame_idx)] = [
-                    round((u_px - cx) * z_obj_mm / max(fx, 1.0), 2),
-                    round(-(v_px - cy) * z_obj_mm / max(fy, 1.0), 2),
-                    round(z_obj_mm, 2),
-                ]
-        sorted_kfs = sorted(kf_pos.keys())
+        sorted_kfs = sorted(primary_pos_map.keys())
         frames = []
         for i in range(n_frames):
-            if not sorted_kfs:
+            if i in primary_pos_map:
+                pos_i = primary_pos_map[i]
+                quat_i = primary_quat_map[i]
+            elif not sorted_kfs:
                 pos_i = [0.0, 0.0, round(z_obj_mm, 2)]
+                quat_i = [0.0, 0.0, 0.0, 1.0]
             elif i <= sorted_kfs[0]:
-                pos_i = kf_pos[sorted_kfs[0]]
+                pos_i = primary_pos_map[sorted_kfs[0]]
+                quat_i = primary_quat_map[sorted_kfs[0]]
             elif i >= sorted_kfs[-1]:
-                pos_i = kf_pos[sorted_kfs[-1]]
+                pos_i = primary_pos_map[sorted_kfs[-1]]
+                quat_i = primary_quat_map[sorted_kfs[-1]]
             else:
                 lo = max(k for k in sorted_kfs if k <= i)
                 hi = min(k for k in sorted_kfs if k >= i)
-                if lo == hi:
-                    pos_i = kf_pos[lo]
-                else:
-                    alpha_t = (i - lo) / float(hi - lo)
-                    pos_i = [round((1.0 - alpha_t) * kf_pos[lo][k] + alpha_t * kf_pos[hi][k], 2) for k in range(3)]
-            frames.append({"t": round(i / max(fps, 1.0), 4), "workpiece_pos": pos_i, "workpiece_quat": [0.0, 0.0, 0.0, 1.0]})
+                alpha_t = (i - lo) / float(max(1, hi - lo))
+                pos_i = [round((1.0 - alpha_t) * primary_pos_map[lo][k] + alpha_t * primary_pos_map[hi][k], 2) for k in range(3)]
+                quat_i = primary_quat_map[lo]
+            fr_rec = {
+                "t": round(i / max(fps, 1.0), 4),
+                "workpiece_pos": pos_i,
+                "workpiece_quat": quat_i,
+            }
+            if i in primary_bb_map:
+                fr_rec["wp_bbox_2d"] = primary_bb_map[i]
+            frames.append(fr_rec)
 
         yield_audit = audit_reconstructed_object_3d(
             obj_path=st["out_obj"] if (st["obj_url_out"] and os.path.isfile(st["out_obj"])) else None,

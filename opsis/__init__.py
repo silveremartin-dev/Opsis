@@ -41,6 +41,7 @@ from opsis.segmentation_backends import (
     compute_semantic_hand_mask,
     refine_object_cutout_rgba,
 )
+from opsis.video_tracker import track_batch_continuously
 from opsis.visual_object_identifier import (
     VisualObjectIdentifier,
     build_multiview_contact_sheet,

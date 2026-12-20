@@ -393,8 +393,17 @@
         const p = currentTrajectory.frames[0].workpiece_pos;
         if (p && p.length === 3) { cx = p[0]; cy = p[1]; cz = p[2]; }
       }
+      let maxDim = 160;
+      const d = currentTrajectory && currentTrajectory.workpiece_dims_mm;
+      if (d) {
+        maxDim = Math.max(Number(d.width || 0), Number(d.depth || 0), Number(d.height || 0), 120);
+      }
+      const camThreeZ = (currentTrajectory && currentTrajectory.camera_three && currentTrajectory.camera_three.position)
+        ? Math.abs(Number(currentTrajectory.camera_three.position[2] || 0))
+        : 0;
+      const camDist = Math.max(680, maxDim * 2.8, camThreeZ * 0.95);
       controls.target.set(cx, cy, cz);
-      camera.position.set(cx, cy, cz + 380);
+      camera.position.set(cx, cy + camDist * 0.18, cz + camDist);
       controls.update();
       renderer.render(scene, camera);
     }
@@ -671,14 +680,16 @@
         } else {
           const traj = o.trajectory_6dof || [];
           const st = traj[idx];
-          if (Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
+          if (st && st.visible && Array.isArray(st.bbox_2d) && st.bbox_2d.length === 4) {
+            bb = st.bbox_2d.map(Number);
+          } else if (st && st.visible && st.pos) {
+            bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
+          } else if (Array.isArray(o.best_bbox) && o.best_bbox.length === 4) {
             const vw = videoPlayer.videoWidth || 1280, vh = videoPlayer.videoHeight || 720;
             const normNeeded = o.best_bbox.some(v => v > 1.5);
             bb = normNeeded
               ? [o.best_bbox[0] / vw, o.best_bbox[1] / vh, o.best_bbox[2] / vw, o.best_bbox[3] / vh]
               : o.best_bbox;
-          } else if (st && st.visible && st.pos) {
-            bb = _projectPosDimsToNorm2D(st.pos, o.dims_mm, intr);
           }
         }
         if (!bb) return;

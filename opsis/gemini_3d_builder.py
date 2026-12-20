@@ -22,6 +22,9 @@ import base64
 import json
 import math
 import os
+import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -232,35 +235,56 @@ def generate_3d_cad_with_gemini(
                 }
             })
 
-    payload_bytes = json.dumps({
-        "contents": [{"parts": parts_payload}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.15},
-    }).encode("utf-8")
-
     env_model = os.environ.get("GEMINI_MODEL", "").strip()
     model_candidates = [
         m for m in (env_model, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-pro") if m
     ]
 
     for model_name in model_candidates:
-        try:
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent?key="
-                + urllib.parse.quote(api_key)
-            )
-            req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            txt = body["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(txt)
-            cad_parts = parsed.get("parts") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
-            if cad_parts:
-                res = assemble_cad_parts_to_obj(cad_parts, target_dims_mm, out_obj_path, max_faces=max_faces)
-                if res and os.path.isfile(res):
-                    print(f"  [3D-PLUGIN:gemini3d] Built clean procedural CAD mesh ({len(cad_parts)} parts) for '{object_name}' -> {os.path.basename(res)}", flush=True)
-                    return res
-        except Exception:
-            continue
+        gen_cfg: Dict = {"responseMimeType": "application/json", "temperature": 0.15}
+        if "2.5" in model_name and "pro" not in model_name:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload_bytes = json.dumps({
+            "contents": [{"parts": parts_payload}],
+            "generationConfig": gen_cfg,
+        }).encode("utf-8")
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key="
+            + urllib.parse.quote(api_key)
+        )
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=max(timeout_sec, 40.0)) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                txt = (
+                    (body.get("candidates") or [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                m_json = re.search(r"(\{.*\}|\[.*\])", txt, flags=re.DOTALL)
+                parsed = json.loads(m_json.group(0) if m_json else txt)
+                cad_parts = parsed.get("parts") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                if cad_parts:
+                    res = assemble_cad_parts_to_obj(cad_parts, target_dims_mm, out_obj_path, max_faces=max_faces)
+                    if res and os.path.isfile(res):
+                        print(f"  [3D-PLUGIN:gemini3d] Built clean procedural CAD mesh ({len(cad_parts)} parts) for '{object_name}' -> {os.path.basename(res)}", flush=True)
+                        return res
+                break
+            except urllib.error.HTTPError as he:
+                if he.code in (429, 503) and attempt < 2:
+                    wait_s = 6.0 * (attempt + 1)
+                    print(f"  [3D-PLUGIN:gemini3d] HTTP {he.code} on {model_name}, retrying in {wait_s:.0f}s...", flush=True)
+                    time.sleep(wait_s)
+                    continue
+                err_msg = re.sub(r"key=[^&\s]+", "key=***", str(he))
+                print(f"  [!] gemini3d failed on {model_name} ({err_msg[:120]})", flush=True)
+                break
+            except Exception as e:
+                err_msg = re.sub(r"key=[^&\s]+", "key=***", str(e))
+                print(f"  [!] gemini3d failed on {model_name} ({type(e).__name__}: {err_msg[:120]})", flush=True)
+                break
 
     return None

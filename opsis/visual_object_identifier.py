@@ -23,7 +23,9 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
+import time
 from typing import Dict, List, Optional, Tuple
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -661,21 +663,17 @@ class VisualObjectIdentifier:
         self,
         video_path: str,
         video_title_context: str = "",
-        num_keyframes: int = 5,
+        num_keyframes: int = 4,
     ) -> List[Dict]:
         """
-        Gemini-First Full-Frame Grounded Multi-Object Discovery:
-        Samples `num_keyframes` full video frames across the clip, passes each full
-        frame + `video_title_context` (YouTube title / metadata) to Gemini Vision,
-        and asks for ALL visible rigid physical objects with:
-          - exact `name` (brand/model when recognizable)
-          - `box_2d`: `[ymin, xmin, ymax, xmax]` in `0..1000` normalized coordinates
-          - `dims_mm`: `[W, D, H]` in mm
-          - `mass_g`: realistic weight in grams
-          - `role` & `is_manipulated`
+        Gemini-First Multi-Frame Grounded Object Discovery (1 API call per clip):
+        Samples `num_keyframes` full video frames across the clip and sends ALL of
+        them in ONE single multimodal Gemini Vision request (with `video_title_context`
+        and automatic HTTP 429/503 backoff) so Gemini has full temporal context across
+        the clip while cutting API requests by 4-5x.
 
-        Returns deduplicated object dicts ready to prompt SAM-2.1 and Hunyuan3D.
-        Returns `[]` if `GEMINI_API_KEY` is not set (caller falls back to Florence-2).
+        Returns deduplicated object dicts with per-frame `box_2d` detections ready to
+        prompt continuous frame-by-frame SAM-2 video tracking and 3D reconstruction.
         """
         if not self.gemini_api_key or not os.path.isfile(video_path):
             return []
@@ -685,22 +683,46 @@ class VisualObjectIdentifier:
             return []
         fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-        fracs = [0.05, 0.25, 0.50, 0.75, 0.92][: max(1, int(num_keyframes))]
+        n_kf = max(1, min(5, int(num_keyframes)))
+        fracs = np.linspace(0.06, 0.92, num=n_kf).tolist() if n_kf > 1 else [0.5]
         sample_indices = sorted({min(total_frames - 1, max(0, int(round(f * (total_frames - 1))))) for f in fracs})
 
-        ctx_line = f"Video title / context: '{video_title_context}'. Use this context when identifying brands/models.\n" if video_title_context else ""
+        frames_data: List[Tuple[int, np.ndarray, str]] = []
+        for slot, f_idx in enumerate(sample_indices):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                continue
+            h, w = bgr.shape[:2]
+            scale = min(1.0, 768.0 / max(w, 1))
+            send_bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
+            ok_enc, buf = cv2.imencode(".jpg", send_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not ok_enc:
+                continue
+            frames_data.append((f_idx, bgr, base64.b64encode(buf.tobytes()).decode("ascii")))
+        cap.release()
+        if not frames_data:
+            return []
+
+        ctx_line = f"Video title / context: '{video_title_context}'. Use this context when identifying exact brands and models.\n" if video_title_context else ""
         prompt = (
             f"{ctx_line}"
-            "Detect ALL distinct rigid physical objects visible in this scene (do NOT include hands, fingers, arms, person, or the table/desk surface). "
-            "Include manipulated objects, packaging/boxes, tools, keys, cylinders, and notable tabletop objects. "
-            "Return ONLY valid JSON with key 'objects': a list of up to 6 objects, each with: "
-            "name (exact brand/model if recognizable, else concise descriptive name), "
-            "box_2d ([ymin, xmin, ymax, xmax] integers scaled 0 to 1000), "
-            "dims_mm ([width_mm, depth_mm, height_mm] realistic real-world dimensions in millimeters), "
-            "mass_g (realistic weight in grams), "
-            "role ('workpiece' | 'container' | 'tool' | 'accessory'), "
-            "is_manipulated (boolean: true if held or actively manipulated)."
+            f"You are given {len(frames_data)} chronological frames (frame_slot 0..{len(frames_data)-1}) from ONE continuous video shot.\n"
+            "Detect ALL distinct rigid physical objects visible across the shot (do NOT include hands, fingers, wrists, arms, person, table/desk, towel, or background).\n"
+            "CRITICAL: Separate distinct physical objects even when adjacent or resting in front of each other (e.g. a pocket knife in front of its packaging box = 2 separate objects; a game controller and its box = 2 separate objects; a lock and its key/tool = 2 separate objects).\n"
+            "Return ONLY valid JSON with key 'objects': a list of up to 6 distinct objects, each with:\n"
+            "- name: exact brand/model if recognizable, else concise descriptive name\n"
+            "- dims_mm: [width_mm, depth_mm, height_mm] realistic real-world dimensions in millimeters\n"
+            "- mass_g: realistic weight in grams\n"
+            "- role: 'workpiece' | 'container' | 'tool' | 'accessory'\n"
+            "- is_manipulated: boolean (true if held or actively manipulated in any frame)\n"
+            "- detections: list of {frame_slot: int, box_2d: [ymin, xmin, ymax, xmax]} (integers scaled 0..1000) for EVERY frame_slot where this object is visible."
         )
+
+        parts: List[Dict] = [{"text": prompt}]
+        for slot, (f_idx, _bgr, jpg_b64) in enumerate(frames_data):
+            parts.append({"text": f"frame_slot={slot} (t={f_idx / max(fps, 1.0):.1f}s):"})
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": jpg_b64}})
 
         env_model = os.environ.get("GEMINI_MODEL", "").strip()
         model_candidates = [
@@ -711,41 +733,25 @@ class VisualObjectIdentifier:
             "table", "desk", "mat", "towel", "cloth", "fabric", "background", "surface", "floor", "wall",
         )
 
-        grouped: Dict[str, Dict] = {}
-        from opsis.scene_object_registry import _semantic_object_family
-
-        for f_idx in sample_indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                continue
-            h, w = bgr.shape[:2]
-            # Resize full frame cleanly to max 960px wide for fast, high-res Gemini Vision spatial detection
-            scale = min(1.0, 960.0 / max(w, 1))
-            send_bgr = cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
-            ok_enc, buf = cv2.imencode(".jpg", send_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-            if not ok_enc:
-                continue
-            jpg_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
-
-            parsed_objs = []
-            last_err = None
-            for model_name in model_candidates:
+        parsed_objs: List[Dict] = []
+        last_err: Optional[Exception] = None
+        for model_name in model_candidates:
+            gen_cfg: Dict = {"responseMimeType": "application/json", "temperature": 0.1}
+            if "2.5" in model_name:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            payload_bytes = json.dumps({
+                "contents": [{"parts": parts}],
+                "generationConfig": gen_cfg,
+            }).encode("utf-8")
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key="
+                + urllib.parse.quote(self.gemini_api_key)
+            )
+            for attempt in range(3):
                 try:
-                    gen_cfg: Dict = {"responseMimeType": "application/json", "temperature": 0.1}
-                    if "2.5" in model_name:
-                        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-                    payload_bytes = json.dumps({
-                        "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": jpg_b64}}]}],
-                        "generationConfig": gen_cfg,
-                    }).encode("utf-8")
-                    url = (
-                        f"https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{model_name}:generateContent?key="
-                        + urllib.parse.quote(self.gemini_api_key)
-                    )
                     req = urllib.request.Request(url, data=payload_bytes, headers={"Content-Type": "application/json"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 30.0)) as resp:
+                    with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 40.0)) as resp:
                         body = json.loads(resp.read().decode("utf-8"))
                     txt = (
                         (body.get("candidates") or [{}])[0]
@@ -758,23 +764,55 @@ class VisualObjectIdentifier:
                     parsed_objs = parsed.get("objects") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                     if parsed_objs:
                         break
+                except urllib.error.HTTPError as he:
+                    last_err = he
+                    if he.code in (429, 503) and attempt < 2:
+                        wait_s = 6.0 * (attempt + 1)
+                        print(f"  [Gemini-Grounded] HTTP {he.code} on {model_name}, retrying in {wait_s:.0f}s...", flush=True)
+                        time.sleep(wait_s)
+                        continue
+                    break
                 except Exception as req_err:
                     last_err = req_err
-                    continue
-            if not parsed_objs and last_err is not None:
-                err_msg = re.sub(r"key=[^&\s]+", "key=***", str(last_err))
-                print(f"  [!] Gemini Vision grounded discovery failed at frame {f_idx} ({type(last_err).__name__}: {err_msg[:160]})", flush=True)
+                    break
+            if parsed_objs:
+                break
 
-            for item in (parsed_objs or []):
-                if not isinstance(item, dict):
+        if not parsed_objs and last_err is not None:
+            err_msg = re.sub(r"key=[^&\s]+", "key=***", str(last_err))
+            print(f"  [!] Gemini Vision multi-frame discovery failed ({type(last_err).__name__}: {err_msg[:160]})", flush=True)
+            return []
+
+        grouped: Dict[str, Dict] = {}
+        from opsis.scene_object_registry import _semantic_object_family
+
+        for item in (parsed_objs or []):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            low_name = name.lower()
+            if any(re.search(rf"\b{re.escape(bt)}\b", low_name) for bt in bg_ban_terms):
+                continue
+
+            # Support both new multi-frame `detections` list and legacy single `box_2d`
+            dets = item.get("detections")
+            if not isinstance(dets, list) or not dets:
+                bb_single = item.get("box_2d")
+                dets = [{"frame_slot": 0, "box_2d": bb_single}] if isinstance(bb_single, list) else []
+
+            for det in dets:
+                if not isinstance(det, dict):
                     continue
-                name = str(item.get("name") or "").strip()
-                bb_raw = item.get("box_2d")
-                if not name or not isinstance(bb_raw, list) or len(bb_raw) != 4:
+                slot = int(det.get("frame_slot", 0))
+                if slot < 0 or slot >= len(frames_data):
                     continue
-                low_name = name.lower()
-                if any(re.search(rf"\b{re.escape(bt)}\b", low_name) for bt in bg_ban_terms):
+                bb_raw = det.get("box_2d")
+                if not isinstance(bb_raw, list) or len(bb_raw) != 4:
                     continue
+                f_idx, bgr, _ = frames_data[slot]
+                h, w = bgr.shape[:2]
                 ymin, xmin, ymax, xmax = [float(v) for v in bb_raw]
                 x0 = max(0, min(w - 1, int(round(xmin / 1000.0 * w))))
                 y0 = max(0, min(h - 1, int(round(ymin / 1000.0 * h))))
@@ -783,7 +821,6 @@ class VisualObjectIdentifier:
                 bw, bh = (x1 - x0), (y1 - y0)
                 if bw < 20 or bh < 20:
                     continue
-                # Reject full-frame or top-edge background strips (tablecloth/towel/desk)
                 if (bw * bh) > 0.88 * float(w * h):
                     continue
                 if bw >= 0.82 * w and y0 <= int(0.02 * h) and y1 <= int(0.68 * h):
@@ -792,7 +829,7 @@ class VisualObjectIdentifier:
                 crop_bgr = bgr[y0:y1, x0:x1]
                 ok_c, cbuf = cv2.imencode(".jpg", crop_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
                 crop_jpeg = cbuf.tobytes() if ok_c else b""
-                area = (x1 - x0) * (y1 - y0)
+                area = bw * bh
 
                 fam = _semantic_object_family(name)
                 if fam not in grouped:
@@ -828,12 +865,10 @@ class VisualObjectIdentifier:
                         if len(name) > len(rec["label"]):
                             rec["label"] = name
 
-        cap.release()
         out = sorted(grouped.values(), key=lambda d: (not d["is_manipulated"], -d["detections_count"], -d["best_area"]))
         for rec in out:
             fa, fd = rec["frame_appear"], rec["frame_disappear"]
-            # Pad appearance range slightly to half-step around sampled keyframes
-            pad = max(1, total_frames // max(2 * len(sample_indices), 2))
+            pad = max(1, total_frames // max(2 * len(frames_data), 2))
             rec["frame_appear"] = max(0, fa - pad)
             rec["frame_disappear"] = min(total_frames - 1, fd + pad)
             rec["intervals"] = [{
@@ -843,5 +878,5 @@ class VisualObjectIdentifier:
                 "t_out": round(rec["frame_disappear"] / max(fps, 1.0), 2),
             }]
         if out:
-            print(f"  [Gemini-Grounded] Discovered {len(out)} object(s) across {len(sample_indices)} keyframes: " + ", ".join(d["label"] for d in out), flush=True)
+            print(f"  [Gemini-Grounded] 1-call multi-frame discovered {len(out)} object(s) across {len(frames_data)} frames: " + ", ".join(d["label"] for d in out), flush=True)
         return out
