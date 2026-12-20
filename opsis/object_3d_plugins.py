@@ -287,31 +287,138 @@ def _plugin_sf3d(
         return None
 
 
+_TRELLIS_PIPE = None
+_TRELLIS_FAILED = False
+
+
 def _plugin_trellis(
     bgr_frame: np.ndarray,
     obj_mask: np.ndarray,
     target_dims_mm: List[float],
     out_obj_path: str,
+    crops_rgba: Optional[List[np.ndarray]] = None,
 ) -> Optional[str]:
-    """Optional Level-2 Plugin: Microsoft TRELLIS 360-deg Image-to-3D on CUDA GPU."""
+    """Optional Level-2 Plugin: Microsoft TRELLIS 360-deg Image-to-3D (native multi-image when >=2 views)."""
+    global _TRELLIS_PIPE, _TRELLIS_FAILED
+    if _TRELLIS_FAILED:
+        return None
     try:
         import torch
         if not torch.cuda.is_available():
             return None
+        _ensure_repo_on_syspath("/content/TRELLIS")
+        from PIL import Image
         from trellis.pipelines import TrellisImageTo3DPipeline
+
+        pil_imgs = []
+        for c in (crops_rgba or [])[:4]:
+            if c is not None and getattr(c, "ndim", 0) == 3 and c.shape[0] >= 16 and c.shape[1] >= 16:
+                pil_imgs.append(Image.fromarray(c[:, :, :4] if c.shape[2] == 4 else c[:, :, :3]))
+        if not pil_imgs:
+            p0 = _make_rgba_cutout_pil(bgr_frame, obj_mask)
+            if p0 is None:
+                return None
+            pil_imgs = [p0]
+        if _TRELLIS_PIPE is None:
+            print("  [3D-PLUGIN:trellis] Loading Microsoft TRELLIS on CUDA GPU...", flush=True)
+            _TRELLIS_PIPE = TrellisImageTo3DPipeline.from_pretrained("JeffreyXiang/TRELLIS-image-large")
+            _TRELLIS_PIPE.cuda()
+        if len(pil_imgs) >= 2 and hasattr(_TRELLIS_PIPE, "run_multi_image"):
+            print(f"  [3D-PLUGIN:trellis] Running Microsoft TRELLIS native multi-view ({len(pil_imgs)} views)...", flush=True)
+            outputs = _TRELLIS_PIPE.run_multi_image(pil_imgs, seed=1)
+        else:
+            print("  [3D-PLUGIN:trellis] Running Microsoft TRELLIS 360-deg Image-to-3D...", flush=True)
+            outputs = _TRELLIS_PIPE.run(pil_imgs[0], seed=1)
+        mesh_out = outputs["mesh"][0].to_trimesh()
+        print(f"  [OK] TRELLIS 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
+        res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        _free_gpu_memory()
+        return res
+    except Exception as e:
+        print(f"  [!] TRELLIS plugin unavailable ({e}), skipping on remaining clips.", flush=True)
+        _TRELLIS_FAILED = True
+        return None
+
+
+_INSTANTMESH_PIPE = None
+_INSTANTMESH_FAILED = False
+
+
+def _plugin_instantmesh(
+    bgr_frame: np.ndarray,
+    obj_mask: np.ndarray,
+    target_dims_mm: List[float],
+    out_obj_path: str,
+) -> Optional[str]:
+    """
+    Level-2 Plugin: TencentARC InstantMesh (the single-frame 3D reconstruction
+    backbone used inside EasyHOI) via diffusers Zero123++ + LRM mesh extraction.
+    """
+    global _INSTANTMESH_PIPE, _INSTANTMESH_FAILED
+    if _INSTANTMESH_FAILED:
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        _ensure_repo_on_syspath("/content/InstantMesh")
+        from PIL import Image
+        from diffusers import DiffusionPipeline, EulerAncestralDiscreteScheduler
 
         pil_img = _make_rgba_cutout_pil(bgr_frame, obj_mask)
         if pil_img is None:
             return None
-        print("  [3D-PLUGIN:trellis] Running Microsoft TRELLIS 360-deg Image-to-3D...", flush=True)
-        pipe = TrellisImageTo3DPipeline.from_pretrained("JeffreyXiang/TRELLIS-image-large")
-        pipe.cuda()
-        outputs = pipe.run(pil_img, seed=1)
-        mesh_out = outputs["mesh"][0].to_trimesh()
-        print(f"  [OK] TRELLIS 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
-        return _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        if _INSTANTMESH_PIPE is None:
+            print("  [3D-PLUGIN:instantmesh] Loading Zero123++ / InstantMesh on CUDA GPU...", flush=True)
+            from omegaconf import OmegaConf
+            from src.utils.train_util import instantiate_from_config
+            from huggingface_hub import hf_hub_download
+
+            cfg_p = "/content/InstantMesh/configs/instant-mesh-large.yaml"
+            if not os.path.isfile(cfg_p):
+                raise FileNotFoundError(f"InstantMesh config not found: {cfg_p}")
+            cfg = OmegaConf.load(cfg_p)
+            mv_pipe = DiffusionPipeline.from_pretrained(
+                "sudo-ai/zero123plus-v1.2", custom_pipeline="/content/InstantMesh/zero123plus", torch_dtype=torch.float16
+            )
+            mv_pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(mv_pipe.scheduler.config, timestep_spacing="trailing")
+            mv_pipe.to("cuda")
+            lrm = instantiate_from_config(cfg.model_config)
+            ckpt_p = hf_hub_download("TencentARC/InstantMesh", "instant_mesh_large.ckpt")
+            sd = torch.load(ckpt_p, map_location="cpu")["state_dict"]
+            sd = {k[14:]: v for k, v in sd.items() if k.startswith("lrm_generator.")}
+            lrm.load_state_dict(sd, strict=True)
+            lrm = lrm.to("cuda").eval()
+            lrm.init_flexicubes_geometry("cuda", fovy=30.0)
+            _INSTANTMESH_PIPE = (mv_pipe, lrm)
+
+        mv_pipe, lrm = _INSTANTMESH_PIPE
+        print("  [3D-PLUGIN:instantmesh] Running InstantMesh single-frame 3D...", flush=True)
+        mv_out = mv_pipe(pil_img, num_inference_steps=30).images[0]
+        # Split 3x2 Zero123++ grid into 6 views
+        arr = np.asarray(mv_out, dtype=np.float32) / 255.0
+        H_g, W_g = arr.shape[:2]
+        h_t, w_t = H_g // 3, W_g // 2
+        views = []
+        for r in range(3):
+            for c in range(2):
+                v = arr[r * h_t : (r + 1) * h_t, c * w_t : (c + 1) * w_t]
+                views.append(torch.from_numpy(v).permute(2, 0, 1))
+        imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda")
+        from src.utils.camera_util import get_zero123plus_input_cameras
+        cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda")
+        with torch.no_grad():
+            planes = lrm.forward_planes(imgs_t, cams)
+            mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
+            verts_m, faces_m = mesh_raw[0].cpu().numpy(), mesh_raw[1].cpu().numpy()
+        mesh_out = trimesh.Trimesh(vertices=verts_m, faces=faces_m, process=False)
+        print(f"  [OK] InstantMesh 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
+        res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
+        _free_gpu_memory()
+        return res
     except Exception as e:
-        print(f"  [!] TRELLIS plugin unavailable ({e})", flush=True)
+        print(f"  [!] InstantMesh plugin unavailable ({e}), skipping on remaining clips.", flush=True)
+        _INSTANTMESH_FAILED = True
         return None
 
 
@@ -554,13 +661,23 @@ def reconstruct_object_3d_multiview(
         is_prismatic = _prefers_procedural_cad(object_name)
 
         candidates: List[Dict] = []
+        from opsis.object_mesh_3d_gen import build_sculpted_textured_obj
+
         model_runners = [
-            ("hunyuan3d", "Hunyuan3D-2mini", lambda p: _try_hunyuan3d_gpu(bgr, mask, target_dims_mm, p)),
+            ("hunyuan3d", "Hunyuan3D-2mv / 2mini", lambda p: (
+                _try_hunyuan3d_mv_gpu(valid, target_dims_mm, p) or _try_hunyuan3d_gpu(bgr, mask, target_dims_mm, p)
+            )),
             ("sf3d", "TripoSR / SF3D", lambda p: _plugin_sf3d(bgr, mask, target_dims_mm, p)),
             ("triposg", "TripoSG", lambda p: _plugin_triposg(bgr, mask, target_dims_mm, p)),
-            ("gemini3d", "Gemini 3D CAD", lambda p: generate_3d_cad_with_gemini(
+            ("trellis", "TRELLIS (Multi-View)", lambda p: _plugin_trellis(bgr, mask, target_dims_mm, p, crops_rgba=valid)),
+            ("instantmesh", "InstantMesh (EasyHOI)", lambda p: _plugin_instantmesh(bgr, mask, target_dims_mm, p)),
+            ("gemini3d", "Gemini 3D CAD (Multi-View)", lambda p: generate_3d_cad_with_gemini(
                 object_name=object_name or "Rigid Object", target_dims_mm=target_dims_mm,
                 out_obj_path=p, crops_rgba=valid, max_faces=16000,
+            )),
+            ("silhouette", "Sculpted Silhouette", lambda p: build_sculpted_textured_obj(
+                bgr_frame=bgr, obj_mask=mask, target_dims_mm=target_dims_mm,
+                out_obj_path=p, object_name=object_name, use_generative_3d=False,
             )),
         ]
         for m_id, m_label, runner in model_runners:

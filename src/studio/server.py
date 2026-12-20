@@ -339,7 +339,9 @@ async def api_clip_trajectory(clip_id: str):
             "sf3d": "TripoSR / SF3D",
             "triposg": "TripoSG",
             "trellis": "TRELLIS",
+            "instantmesh": "InstantMesh (EasyHOI)",
             "gemini3d": "Gemini 3D CAD",
+            "silhouette": "Sculpted Silhouette",
         }
         for o in dedup:
             obj_url = o.get("obj_url") or ""
@@ -351,7 +353,7 @@ async def api_clip_trajectory(clip_id: str):
                     for v in (o.get("mesh_variants_scored") or [])
                     if isinstance(v, dict) and v.get("id")
                 }
-                for tag in ("hunyuan3d", "sf3d", "triposg", "trellis", "gemini3d"):
+                for tag in ("hunyuan3d", "sf3d", "triposg", "trellis", "instantmesh", "gemini3d", "silhouette"):
                     cand_rel = f"{base_rel}_{tag}.obj"
                     if os.path.isfile(os.path.join(REPO_ROOT, cand_rel.lstrip("/"))):
                         variants[tag] = cand_rel
