@@ -514,9 +514,15 @@ def reconstruct_object_3d_multiview(
         gm_score = audit_reconstructed_object_3d(gm_built, target_dims_mm, reference_crop_rgba=valid[0])["filter_score"] if (gm_built and os.path.isfile(gm_built)) else -1.0
         print(f"  [COMPARE 3D] '{object_name}': Hunyuan3D QA={hy_score:.3f} vs Gemini3D QA={gm_score:.3f}", flush=True)
 
+        # Prefer Hunyuan3D on organic/complex objects unless Gemini3D clearly wins by >= 0.15 (or object is prismatic/box)
+        is_prismatic = _prefers_procedural_cad(object_name)
+        pick_hy = bool(
+            hy_built and os.path.isfile(hy_built)
+            and (hy_score >= gm_score if is_prismatic else (hy_score >= 0.55 and (gm_score - hy_score) < 0.15))
+        )
         winner_path, winner_tag = (
             (hy_built, f"compare_winner:{hy_backend}(hy={hy_score:.2f}_vs_gm={gm_score:.2f})")
-            if hy_score >= gm_score and hy_built and os.path.isfile(hy_built)
+            if pick_hy
             else (gm_built, f"compare_winner:gemini3d_cad(gm={gm_score:.2f}_vs_hy={hy_score:.2f})")
         )
         if winner_path and os.path.isfile(winner_path):
