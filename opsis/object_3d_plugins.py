@@ -459,6 +459,17 @@ def _try_hunyuan3d_mv_gpu(
         return None
 
 
+def _prefers_procedural_cad(object_name: str) -> bool:
+    """Routes clean geometric/prismatic objects to Gemini 3.5 Flash CAD in `hybrid` mode."""
+    q = (object_name or "").lower()
+    cad_keywords = (
+        "box", "packaging", "carton", "sleeve", "case", "container", "card", "manual",
+        "brochure", "book", "scale", "jar", "bottle", "spray", "can", "wd-40", "cube",
+        "rubik", "deck", "keyboard", "tray", "tablet", "phone",
+    )
+    return any(kw in q for kw in cad_keywords)
+
+
 def reconstruct_object_3d_multiview(
     crops_rgba: List[np.ndarray],
     target_dims_mm: List[float],
@@ -469,17 +480,54 @@ def reconstruct_object_3d_multiview(
 ) -> Tuple[Optional[str], str]:
     """
     Full cascading multi-view 3D reconstruction entry point:
-      0. Dedicated `gemini3d` mode: 100% Gemini Procedural 3D CAD (<=8k faces, .obj + .mtl, zero GPU)
-      1. Native Multi-View `Hunyuan3D-2mv` (when `>= 2` views and `>= 18GB VRAM`)
-      2. Level-2 Single-View 360-deg plugins (`Hunyuan3D-2mini` -> `SF3D/TripoSR`)
-      3. `gemini3d` procedural CAD fallback (when GPU generative plugins fail or offline)
-      4. Tier-2 Sculpted Silhouette 3D relief mesh (guaranteed non-empty fallback)
+      - `gemini3d`: 100% Gemini 3.5 Flash Procedural 3D CAD (<=16k faces, .obj + .mtl, zero GPU)
+      - `hybrid`: Routes prismatic/geometric objects to `gemini3d` (Gemini 3.5 Flash CAD) and
+        organic/ergonomic objects to `Hunyuan3D-2mini/2mv` (with `gemini3d` fallback)
+      - `compare`: Runs BOTH `Hunyuan3D` and `gemini3d` side-by-side (`*_hunyuan3d.obj` &
+        `*_gemini3d.obj`), audits both with 3D Auto-QA, and promotes the winner to `out_obj_path`
+      - `hunyuan3d` / `auto`: `Hunyuan3D-2mv` (if >=18GB VRAM) -> `Hunyuan3D-2mini` -> `SF3D` -> `gemini3d` -> Tier-2 Silhouette
     """
     valid = [c for c in (crops_rgba or []) if c is not None and getattr(c, "ndim", 0) == 3]
     if not valid:
         return None, "failed"
 
-    if plugin_mode == "gemini3d":
+    if plugin_mode == "compare":
+        import shutil
+        from opsis.mesh_qa import audit_reconstructed_object_3d
+        from opsis.gemini_3d_builder import generate_3d_cad_with_gemini
+
+        base_no_ext = out_obj_path[:-4] if out_obj_path.lower().endswith(".obj") else out_obj_path
+        hy_path = f"{base_no_ext}_hunyuan3d.obj"
+        gm_path = f"{base_no_ext}_gemini3d.obj"
+
+        hy_built, hy_backend = reconstruct_object_3d_multiview(
+            valid, target_dims_mm, hy_path, object_name=object_name, plugin_mode="hunyuan3d", allow_silhouette_fallback=False
+        )
+        gm_built = generate_3d_cad_with_gemini(
+            object_name=object_name or "Rigid Object",
+            target_dims_mm=target_dims_mm,
+            out_obj_path=gm_path,
+            crops_rgba=valid,
+            max_faces=16000,
+        )
+        hy_score = audit_reconstructed_object_3d(hy_built, target_dims_mm, reference_crop_rgba=valid[0])["filter_score"] if (hy_built and os.path.isfile(hy_built)) else -1.0
+        gm_score = audit_reconstructed_object_3d(gm_built, target_dims_mm, reference_crop_rgba=valid[0])["filter_score"] if (gm_built and os.path.isfile(gm_built)) else -1.0
+        print(f"  [COMPARE 3D] '{object_name}': Hunyuan3D QA={hy_score:.3f} vs Gemini3D QA={gm_score:.3f}", flush=True)
+
+        winner_path, winner_tag = (
+            (hy_built, f"compare_winner:{hy_backend}(hy={hy_score:.2f}_vs_gm={gm_score:.2f})")
+            if hy_score >= gm_score and hy_built and os.path.isfile(hy_built)
+            else (gm_built, f"compare_winner:gemini3d_cad(gm={gm_score:.2f}_vs_hy={hy_score:.2f})")
+        )
+        if winner_path and os.path.isfile(winner_path):
+            shutil.copy2(winner_path, out_obj_path)
+            w_mtl = winner_path[:-4] + ".mtl"
+            if os.path.isfile(w_mtl):
+                shutil.copy2(w_mtl, out_obj_path[:-4] + ".mtl")
+            return out_obj_path, winner_tag
+        # Fall through to silhouette fallback if both failed
+
+    if plugin_mode == "gemini3d" or (plugin_mode == "hybrid" and _prefers_procedural_cad(object_name)):
         from opsis.gemini_3d_builder import generate_3d_cad_with_gemini
         g_res = generate_3d_cad_with_gemini(
             object_name=object_name or "Rigid Object",
@@ -489,9 +537,10 @@ def reconstruct_object_3d_multiview(
             max_faces=16000,
         )
         if g_res is not None:
-            return g_res, "level2_gemini3d_cad"
+            return g_res, ("hybrid_gemini3d_cad" if plugin_mode == "hybrid" else "level2_gemini3d_cad")
 
-    if len(valid) >= 2 and plugin_mode in ("hunyuan3d", "auto"):
+    eff_mode = "hunyuan3d" if plugin_mode == "hybrid" else plugin_mode
+    if len(valid) >= 2 and eff_mode in ("hunyuan3d", "auto"):
         mv_res = _try_hunyuan3d_mv_gpu(valid, target_dims_mm, out_obj_path)
         if mv_res is not None:
             return mv_res, "level2_hunyuan3d_2mv"
@@ -505,7 +554,7 @@ def reconstruct_object_3d_multiview(
         target_dims_mm=target_dims_mm,
         out_obj_path=out_obj_path,
         object_name=object_name,
-        plugin_mode=plugin_mode,
+        plugin_mode=eff_mode,
     )
     if built is not None:
         return built, backend

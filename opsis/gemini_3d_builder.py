@@ -124,6 +124,24 @@ def assemble_cad_parts_to_obj(
     if not built_parts:
         return None
 
+    # Snap any accidentally floating secondary parts onto the primary body's bounding box so the CAD assembly is physically connected
+    if len(built_parts) > 1:
+        main_idx = max(range(len(built_parts)), key=lambda k: float(built_parts[k][0].bounding_box.volume))
+        main_bounds = built_parts[main_idx][0].bounds
+        for idx_p, (m, _mn, _cv, _sh) in enumerate(built_parts):
+            if idx_p == main_idx:
+                continue
+            b_min, b_max = m.bounds[0], m.bounds[1]
+            # Check axis-aligned gap between part and main body; if detached by > 3mm, translate toward main body
+            shift = np.zeros(3, dtype=np.float64)
+            for ax in range(3):
+                if b_min[ax] > main_bounds[1][ax] + 3.0:
+                    shift[ax] = (main_bounds[1][ax] - 1.0) - b_min[ax]
+                elif b_max[ax] < main_bounds[0][ax] - 3.0:
+                    shift[ax] = (main_bounds[0][ax] + 1.0) - b_max[ax]
+            if np.linalg.norm(shift) > 0.1:
+                m.apply_translation(shift)
+
     # Compute combined bounding box to center and rescale cleanly to verified target_dims_mm
     all_verts = np.vstack([np.asarray(m.vertices, dtype=np.float64) for m, _, _, _ in built_parts])
     vmin, vmax = all_verts.min(axis=0), all_verts.max(axis=0)
@@ -209,11 +227,14 @@ def generate_3d_cad_with_gemini(
 
     w_mm, d_mm, h_mm = [round(float(v), 1) for v in target_dims_mm[:3]]
     prompt = (
-        f"Design a clean, recognizable, symmetric 3D CAD assembly for the real-world object: '{object_name}'. "
-        f"Target real-world bounding dimensions: width={w_mm} mm (X), height={h_mm} mm (Y), depth={d_mm} mm (Z). "
-        "Decompose the object into 6 to 28 geometric primitives (main body, grips, buttons, thumbsticks, lid, shackle, "
-        "blade, rivets, nozzles, labels, etc.) so its 3D silhouette and iconic details are immediately recognizable "
-        "from all angles (front, back, side, top). "
+        f"Design a clean, accurate, physically connected 3D CAD assembly for the real-world object: '{object_name}'. "
+        f"Target real-world bounding dimensions: width={w_mm} mm (X, left-right), height={h_mm} mm (Y, vertical UP), depth={d_mm} mm (Z, front-back). "
+        "STRICT GEOMETRY RULES:\n"
+        "1. Coordinate convention: +Y is UP (resting flat on a tabletop), +Z faces the viewer, centered at [0, 0, 0].\n"
+        "2. EVERY part MUST physically touch or overlap the main body by at least 1 mm — ZERO floating disconnected parts!\n"
+        "3. Cylinders/capsules are aligned along Z by default; set rotation_deg explicitly (e.g. [90, 0, 0] to stand upright along Y, [0, 90, 0] to lie along X).\n"
+        "4. Decompose into 8 to 32 geometric primitives (main chassis/body, grips, buttons, thumbsticks, screen, lid, shackle, "
+        "blade, spout, handle, rivets, nozzles, cap, etc.) so its 3D silhouette and iconic details are immediately recognizable from all angles.\n"
         "Return ONLY valid JSON with key 'parts': a list of objects, each with:\n"
         "- type: one of 'box', 'cylinder', 'capsule', 'sphere', 'cone', 'torus'\n"
         "- pos_mm: [x, y, z] center in millimeters\n"
@@ -235,9 +256,9 @@ def generate_3d_cad_with_gemini(
                 }
             })
 
-    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    env_model = os.environ.get("GEMINI_3D_MODEL", "").strip() or os.environ.get("GEMINI_MODEL", "").strip()
     model_candidates = [
-        m for m in (env_model, "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-flash-latest") if m
+        m for m in (env_model, "gemini-3.5-flash", "gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-flash-lite-latest") if m
     ]
 
     for model_name in model_candidates:
