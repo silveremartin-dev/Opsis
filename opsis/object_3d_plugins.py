@@ -524,12 +524,12 @@ def _plugin_instantmesh(
             print("  [3D-PLUGIN:instantmesh] Running InstantMesh single-frame 3D (Zero123++ -> LRM)...", flush=True)
             # Stage 1: Zero123++ 6-view diffusion on GPU, then offload to CPU to save T4 VRAM
             mv_pipe.to("cuda")
-            with torch.no_grad():
-                mv_out = mv_pipe(im_rgb, num_inference_steps=30).images[0]
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+                mv_out = mv_pipe(im_rgb, num_inference_steps=28).images[0]
             mv_pipe.to("cpu")
             _free_gpu_memory()
 
-            # Split 3x2 Zero123++ grid into 6 views
+            # Split 3x2 Zero123++ grid into 6 views resized cleanly to 320x320
             arr = np.asarray(mv_out, dtype=np.float32) / 255.0
             H_g, W_g = arr.shape[:2]
             h_t, w_t = H_g // 3, W_g // 2
@@ -537,19 +537,24 @@ def _plugin_instantmesh(
             for r in range(3):
                 for c in range(2):
                     v = arr[r * h_t : (r + 1) * h_t, c * w_t : (c + 1) * w_t]
+                    if v.shape[0] != 320 or v.shape[1] != 320:
+                        v = cv2.resize(v, (320, 320), interpolation=cv2.INTER_AREA)
                     views.append(torch.from_numpy(v).permute(2, 0, 1))
-            imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda")
-            cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda")
+            imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda", dtype=torch.float16)
+            cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda", dtype=torch.float16)
 
-            # Stage 2: LRM FlexiCubes mesh extraction on GPU, then offload to CPU
+            # Stage 2: LRM FlexiCubes mesh extraction in FP16 autocast on GPU, then offload to CPU
             lrm.to("cuda")
             if getattr(lrm, "geometry", None) is None or not getattr(lrm, "_fc_ready", False):
                 lrm.init_flexicubes_geometry("cuda", fovy=30.0)
                 lrm._fc_ready = True
-            with torch.no_grad():
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
                 planes = lrm.forward_planes(imgs_t, cams)
+                del imgs_t, cams
+                torch.cuda.empty_cache()
                 mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
-                verts_m, faces_m = mesh_raw[0].cpu().numpy(), mesh_raw[1].cpu().numpy()
+                verts_m, faces_m = mesh_raw[0].float().cpu().numpy(), mesh_raw[1].cpu().numpy()
+                del planes, mesh_raw
             lrm.to("cpu")
 
         mesh_out = trimesh.Trimesh(vertices=verts_m, faces=faces_m, process=False)
