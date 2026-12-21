@@ -88,7 +88,7 @@ Opsis/
 │   ├── opsis_cli.py                 # Headless batch Video-to-3D-Object CLI & Studio `.zip` bundler
 │   └── benchmark_opsis.py           # Reproducible Opsis benchmark suite
 ├── notebooks/
-│   └── opsis_object_extraction_gpu.ipynb  # Autonomous Colab GPU extractor (`MyDrive/Developpement/DonneesProjets/Opsis_*`)
+│   └── opsis_object_extraction_gpu.ipynb  # Autonomous Colab GPU extractor (`MyDrive/Developpement/Opsis_*`)
 ├── docs/
 │   ├── ARCHITECTURE.md              # This document
 │   ├── BENCHMARK.md                 # Reproducible Opsis benchmark results
