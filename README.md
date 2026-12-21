@@ -36,12 +36,12 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
   Harvests 4–6 sharpest, least-occluded viewpoints as an object rotates, recovers relative virtual camera orbit poses (`opsis/multiview_geometry.py`), and drives **pose-aware 6-face photographic texture baking**.
 * **Global Relative Metric Scale Graph (`opsis/metric_scale_graph.py`)**:
   Jointly solves the metric dimensions of **all co-visible objects** via weighted log-linear least squares combining Gemini/Web product specs (protected against close-up distortion), Depth-Pro per-object depths, and co-visible pixel size ratios.
-* **4 Selectable 3D Mesh Modes (`hunyuan3d` | `gemini3d` | `hybrid` | `compare`) + MuJoCo Prep**:
+* **Multi-Model 3D Mesh Competition (`all_models` | `hunyuan3d` | `gemini3d` | `hybrid` | `compare`) + MuJoCo Prep**:
+  * **`all_models` (Colab default)**: Runs **model-by-model** across the entire batch (`Hunyuan3D-2mv/2mini`, `TripoSG`, `TripoSR/SF3D`, `InstantMesh`, `TRELLIS`, `Gemini 3D CAD`, `Sculpted Silhouette`) on the cleanest SAM-2 cutouts (isotropic uniform scaling, zero VRAM/CPU OOM), grades every mesh with **3D Auto-QA** (`opsis/mesh_qa.py`), promotes the best model automatically, and exposes **all variants + % scores** in Opsis Studio's **`3D Model:`** dropdown.
   * **`hunyuan3d`**: `Hunyuan3D-2mv` (≥ 18 GB VRAM) → `Hunyuan3D-2mini` → `SF3D/TripoSR` on clean SAM-2 cutouts.
-  * **`gemini3d`**: Procedural connected `Y-up` CAD via **`gemini-3.5-flash`** (`opsis/gemini_3d_builder.py`, zero GPU, ≤ 16k faces) + 6-face photographic texture bake.
-  * **`hybrid`**: Automatically routes geometric/prismatic objects (boxes, cards, bottles, scales) to **`gemini3d` (`gemini-3.5-flash`)** and organic/complex objects (controllers, consoles, padlocks, kettles) to **`Hunyuan3D`**.
-  * **`compare`**: Generates **both** `*_hunyuan3d.obj` and `*_gemini3d.obj` side-by-side, grades both with **3D Auto-QA** (`opsis/mesh_qa.py`), promotes the winner, and enables live **A/B switching in Opsis Studio**.
-  * All modes run `pyfqmr` decimation (≤ 16,000 triangles), `CoACD` convex hull export (`*_collision.obj`), and persistent **local + Colab stage caching** (`data/clip_cache/` or `MyDrive/Developpement/Opsis_Clip_Cache`).
+  * **`gemini3d`**: Procedural connected `Y-up` CAD via **`gemini-3.5-flash-lite`** (`opsis/gemini_3d_builder.py`, zero GPU, ≤ 16k faces) + 6-face photographic texture bake.
+  * **`hybrid` / `compare`**: Routes geometric/prismatic objects (boxes, cases, bottles, scales) to `gemini3d` and organic/mechanical objects to `Hunyuan3D`, or compares both side-by-side.
+  * All modes run `pyfqmr` decimation (≤ 16,000 triangles), fast `CoACD` convex hull export (`*_collision.obj`), **shared metric scene-depth plane alignment** for interacting objects, and persistent **local + Colab chunked stage caching** (`data/clip_cache/` or `MyDrive/Developpement/Opsis_Clip_Cache`).
 
 ---
 
@@ -49,15 +49,21 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
 
 Opsis Studio provides a lightweight, focused 3-pane web inspector (`http://127.0.0.1:8065`):
 * **Header Bar**: Clip switcher, YouTube source link, global **`Quarantine`** dropdown, and **`? Help & About`**.
-* **Left Pane**: `Video & Objects` (synchronized video + live active objects + toggleable 2D bbox overlay) | `Scene Info` (`Hands Detected in Scene`, YouTube link, **Camera Optics & Depth Priors**, Quarantine reasons) | **`Objects Infos`** (interactive 3-button mouse 3D previews, **`Hunyuan3D` / `Gemini 3D`** badges, exact **Gemini Flash model version**, live A/B switcher, and `[frame_appear, frame_disappear]` ranges).
-* **Center Pane**: Three.js 3D viewport with floating **3D object labels**, Raycaster click-to-identify, auto-framed camera distance, and **`A/B Mesh` (`Active` / `Hunyuan3D` / `Gemini 3D`)** toggle when both variants are present.
+* **Left Pane**: `Video & Objects` (synchronized video + live active objects + toggleable 2D bbox overlay) | `Scene Info` (`Hands Detected in Scene`, YouTube link, **Camera Optics & Depth Priors**, Quarantine reasons) | **`Objects Infos`** (interactive 3-button mouse 3D previews, per-object **`3D Model:` scored dropdown** switching live between `Hunyuan3D-2mini`, `TripoSG`, `TripoSR/SF3D`, `Gemini 3D CAD`, and `Silhouette`, exact **Gemini Flash model version**, and `[frame_appear, frame_disappear]` ranges).
+* **Center Pane**: Three.js 3D viewport with floating **3D object labels**, Raycaster click-to-identify, auto-framed camera distance, and **camera-consistent shared metric depth plane** so interacting objects (e.g., key approaching padlock) stay aligned in 3D.
 * **Right Pane**: Metric scale, **Gemini Model** & **3D Engine** audit + one-click per-shot / all-scenes **3D Objects Bundle (`.zip`)** export.
 
 ### Live Studio Showcase
 
-| Video & 3D Object Viewport (`Video contains hands` + 3D Labels) | `Object Infos` Interactive 3D Previews & Metric Scale Audit |
+| Video & 3D Object Viewport (Synchronized 2D/3D + Floating Labels) | `Objects Infos` Interactive 3D Previews & Multi-Model Selector |
 | :---: | :---: |
 | ![Opsis Studio — Video & Objects](docs/images/opsis_studio_video_objects.jpg) | ![Opsis Studio — Object Infos](docs/images/opsis_studio_object_infos.jpg) |
+
+### Multi-Model 3D Reconstruction Contact Sheet (8 Clips / 19 Objects)
+
+Side-by-side comparison of **5 competing 3D generators** (`Hunyuan3D-2mini`, `TripoSG`, `TripoSR / SF3D`, `Gemini 3D CAD`, `Sculpted Silhouette`) automatically scored by **3D Auto-QA** (`★` = default winner promoted in Opsis Studio):
+
+![Opsis Multi-Model 3D Contact Sheet](docs/images/opsis_3d_contact_sheet.png)
 
 ### Launch Opsis Studio
 * **Windows**: Double-click `start_web_browser.bat`
