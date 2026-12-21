@@ -106,13 +106,15 @@ def _decimate_to_target_faces(
 def export_coacd_collision_parts(
     obj_path: str,
     out_obj_path: Optional[str] = None,
-    threshold: float = 0.05,
-    max_convex_hull: int = 16,
+    threshold: float = 0.12,
+    max_convex_hull: int = 8,
 ) -> Optional[str]:
     """
     Optional Praxis/MuJoCo bridge brick: decomposes a concave 3D mesh (e.g. padlock
     shackle, mug handle, controller grips) into convex collision hulls using `coacd`
     and exports a combined `*_collision.obj` file. Returns the output path or `None`.
+    Uses fast MCTS parameters (`resolution=25`, `mcts_iterations=50`, `max_depth=2`)
+    so decomposition finishes in ~2-5s on CPU instead of minutes.
     """
     if not obj_path or not os.path.isfile(obj_path):
         return None
@@ -123,7 +125,15 @@ def export_coacd_collision_parts(
         if mesh.is_empty or len(mesh.faces) < 4:
             return None
         c_mesh = coacd.Mesh(np.asarray(mesh.vertices, dtype=np.float64), np.asarray(mesh.faces, dtype=np.int32))
-        parts = coacd.run_coacd(c_mesh, threshold=float(threshold), max_convex_hull=int(max_convex_hull))
+        parts = coacd.run_coacd(
+            c_mesh,
+            threshold=float(threshold),
+            max_convex_hull=int(max_convex_hull),
+            preprocess_resolution=25,
+            mcts_iterations=50,
+            mcts_max_depth=2,
+            mcts_nodes=12,
+        )
         if not parts:
             return None
         combined = trimesh.util.concatenate([trimesh.Trimesh(vertices=v, faces=f, process=False) for v, f in parts])
