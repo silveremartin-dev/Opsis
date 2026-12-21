@@ -377,12 +377,13 @@ _TRELLIS_FAILED = False
 
 
 def _install_kaolin_shim() -> None:
-    """Provides a lightweight pure-PyTorch `kaolin` shim for TRELLIS FlexiCubes on Python 3.13 Colab."""
-    if "kaolin" in sys.modules:
+    """Provides a lightweight pure-PyTorch `kaolin` package shim for TRELLIS FlexiCubes on Python 3.13 Colab."""
+    if "kaolin" in sys.modules and getattr(sys.modules["kaolin"], "__path__", None) is not None:
         return
     try:
         import kaolin  # noqa: F401
-        return
+        if getattr(kaolin, "__path__", None) is not None:
+            return
     except Exception:
         pass
     import types
@@ -391,15 +392,27 @@ def _install_kaolin_shim() -> None:
         # vertices_features: (B, V, C), faces: (F, 3) -> (B, F, 3, C)
         return vertices_features[:, faces.long()]
 
-    kaolin_mod = types.ModuleType("kaolin")
-    ops_mod = types.ModuleType("kaolin.ops")
+    def _mk_pkg(name: str):
+        m = types.ModuleType(name)
+        m.__path__ = []
+        return m
+
+    kaolin_mod = _mk_pkg("kaolin")
+    ops_mod = _mk_pkg("kaolin.ops")
     mesh_mod = types.ModuleType("kaolin.ops.mesh")
     mesh_mod.index_vertices_by_faces = _index_vertices_by_faces
+    utils_mod = _mk_pkg("kaolin.utils")
+    testing_mod = types.ModuleType("kaolin.utils.testing")
+    testing_mod.check_tensor = lambda *a, **k: True
     ops_mod.mesh = mesh_mod
+    utils_mod.testing = testing_mod
     kaolin_mod.ops = ops_mod
+    kaolin_mod.utils = utils_mod
     sys.modules["kaolin"] = kaolin_mod
     sys.modules["kaolin.ops"] = ops_mod
     sys.modules["kaolin.ops.mesh"] = mesh_mod
+    sys.modules["kaolin.utils"] = utils_mod
+    sys.modules["kaolin.utils.testing"] = testing_mod
 
 
 def _plugin_trellis(
@@ -582,17 +595,32 @@ def _plugin_instantmesh(
             imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda", dtype=torch.float16)
             cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda", dtype=torch.float16)
 
-            # Stage 2: LRM forward_planes in FP16 autocast (fits T4 15GB), then FlexiCubes extract_mesh in FP32
-            # (FlexiCubes index_add_ requires Float32 source matching its Float32 accumulator).
+            # Stage 2: Run LRM `forward_planes` AND triplane MLP queries in FP16 autocast (~7.5 GB, fits T4 15 GB),
+            # while forcing ONLY the final FlexiCubes `get_mesh` / `isosurface` step into FP32 so `index_add_`
+            # never hits `self (Float) and source (Half)` mismatch.
             lrm.to("cuda")
             if getattr(lrm, "geometry", None) is None or not getattr(lrm, "_fc_ready", False):
                 lrm.init_flexicubes_geometry("cuda", fovy=30.0)
+                geom = getattr(lrm, "geometry", None)
+                if geom is not None:
+                    def _wrap_fp32(fn):
+                        def _wrapped(*args, **kwargs):
+                            def _to_f32(x):
+                                return x.float() if (isinstance(x, torch.Tensor) and x.is_floating_point()) else x
+                            args32 = tuple(_to_f32(a) for a in args)
+                            kw32 = {k: _to_f32(v) for k, v in kwargs.items()}
+                            with torch.amp.autocast("cuda", enabled=False):
+                                return fn(*args32, **kw32)
+                        return _wrapped
+                    for _attr in ("get_mesh", "isosurface"):
+                        if hasattr(geom, _attr) and callable(getattr(geom, _attr)):
+                            setattr(geom, _attr, _wrap_fp32(getattr(geom, _attr)))
+                    if hasattr(geom, "flexicubes") and callable(geom.flexicubes):
+                        geom.flexicubes = _wrap_fp32(geom.flexicubes)
                 lrm._fc_ready = True
-            with torch.no_grad():
-                with torch.amp.autocast("cuda", dtype=torch.float16):
-                    planes = lrm.forward_planes(imgs_t, cams)
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+                planes = lrm.forward_planes(imgs_t, cams)
                 del imgs_t, cams
-                planes = planes.float()
                 torch.cuda.empty_cache()
                 mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
                 verts_m, faces_m = mesh_raw[0].float().cpu().numpy(), mesh_raw[1].cpu().numpy()
