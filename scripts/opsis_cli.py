@@ -1235,7 +1235,11 @@ def process_video_shots(
         # occupies CPU/GPU RAM at a time (prevents Colab 12.7 GB CPU RAM SIGKILL OOM!).
         batch_results: Dict[str, Tuple[Optional[str], str]] = {}
         if object_3d_plugin == "all_models" and pending_jobs:
-            batch_results = reconstruct_batch_all_models(pending_jobs)
+            batch_results = reconstruct_batch_all_models(
+                pending_jobs,
+                cache_dir=cache_dir,
+                force_recompute=force_recompute,
+            )
 
         for job in pending_jobs:
             st, cid, it = job["st"], job["cid"], job["it"]

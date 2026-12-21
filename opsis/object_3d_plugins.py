@@ -850,13 +850,19 @@ def get_last_variant_scores(out_obj_path: str) -> List[Dict]:
     return list(_LAST_VARIANT_SCORES.get(os.path.abspath(out_obj_path), []))
 
 
-def reconstruct_batch_all_models(jobs: List[Dict]) -> Dict[str, Tuple[Optional[str], str]]:
+def reconstruct_batch_all_models(
+    jobs: List[Dict],
+    cache_dir: str = "",
+    force_recompute: bool = False,
+) -> Dict[str, Tuple[Optional[str], str]]:
     """
-    Memory-safe MODEL-BY-MODEL `all_models` 3D reconstruction across an entire batch of objects.
-    Loads ONE heavy GPU 3D model at a time, runs it on all objects, and completely frees BOTH
-    CPU RAM and GPU VRAM (`unload_3d_plugins()`) before loading the next model — preventing
-    Colab 12.7 GB CPU RAM SIGKILL OOM while keeping zero model reloads.
-    Each job dict must contain: `crops_rgba`, `target_dims_mm`, `out_obj_path`, `object_name`.
+    Memory-safe MODEL-BY-MODEL `all_models` 3D reconstruction across an entire batch of objects
+    with **per-model persistent caching**:
+      - Loads ONE heavy GPU 3D model at a time, runs it ONLY on objects that do not already have
+        a cached `<clip_id>_<suffix>_<model_id>.obj` in `cache_dir` (unless `force_recompute=True`),
+        and completely frees BOTH CPU RAM and GPU VRAM (`unload_3d_plugins()`) before the next model.
+      - When all objects already have a cached mesh for a model stage, that GPU model is skipped
+        entirely (0s load time, 0 recomputation).
     """
     import shutil
     from opsis.mesh_qa import audit_reconstructed_object_3d
@@ -878,6 +884,7 @@ def reconstruct_batch_all_models(jobs: List[Dict]) -> Dict[str, Tuple[Optional[s
         out_p = job["out_obj_path"]
         base_no_ext = out_p[:-4] if out_p.lower().endswith(".obj") else out_p
         prepared.append({
+            "cid": job.get("cid") or "",
             "out_obj_path": out_p,
             "base_no_ext": base_no_ext,
             "object_name": job.get("object_name") or "",
@@ -920,33 +927,80 @@ def reconstruct_batch_all_models(jobs: List[Dict]) -> Dict[str, Tuple[Optional[s
     ]
 
     for m_idx, (m_id, m_label, is_gpu_heavy, runner) in enumerate(model_stages, start=1):
-        print(f"  [ALL-3D STAGE {m_idx}/{len(model_stages)}] Running {m_label} across {len(prepared)} object(s)...", flush=True)
+        # Partition objects into per-model cache hits vs objects that genuinely need generation
+        cached_hits = []
+        to_run = []
         for it in prepared:
             var_path = f"{it['base_no_ext']}_{m_id}.obj"
+            c_obj = (
+                os.path.join(cache_dir, it["cid"], os.path.basename(var_path))
+                if (cache_dir and it["cid"] and not force_recompute)
+                else ""
+            )
+            if c_obj and os.path.isfile(c_obj) and os.path.getsize(c_obj) >= 500:
+                shutil.copy2(c_obj, var_path)
+                for ext in (".mtl", ".png"):
+                    src_e = c_obj[:-4] + ext
+                    if os.path.isfile(src_e):
+                        shutil.copy2(src_e, var_path[:-4] + ext)
+                cached_hits.append((it, var_path))
+            else:
+                to_run.append((it, var_path))
+
+        if not to_run:
+            print(
+                f"  [ALL-3D STAGE {m_idx}/{len(model_stages)}] {m_label}: all {len(cached_hits)} object(s) restored from per-model cache (0 GPU work)!",
+                flush=True,
+            )
+        else:
+            cache_note = f" ({len(cached_hits)} cached, {len(to_run)} missing)" if cached_hits else ""
+            print(
+                f"  [ALL-3D STAGE {m_idx}/{len(model_stages)}] Running {m_label} across {len(to_run)} object(s){cache_note}...",
+                flush=True,
+            )
+
+        stage_outputs = list(cached_hits)
+        for it, var_path in to_run:
             try:
                 built = runner(it, var_path)
             except Exception as run_err:
                 print(f"  [!] ALL-3D runner '{m_id}' failed on '{it['object_name']}': {type(run_err).__name__}: {run_err}", flush=True)
                 built = None
             if built and os.path.isfile(built):
-                qa = audit_reconstructed_object_3d(built, it["target_dims_mm"], reference_crop_rgba=it["best_crop"])
-                raw_score = float(qa.get("filter_score", 0.5))
-                if m_id == "silhouette":
-                    rank_score = max(0.0, raw_score - 0.18)
-                elif m_id == "gemini3d" and not it["is_prismatic"]:
-                    rank_score = max(0.0, raw_score - 0.14)
-                else:
-                    rank_score = raw_score
-                it["candidates"].append({
-                    "id": m_id,
-                    "label": m_label,
-                    "path": built,
-                    "url": f"/data/models/{os.path.basename(built)}",
-                    "score": round(raw_score, 3),
-                    "rank_score": round(rank_score, 3),
-                })
+                # Immediately persist per-model mesh into cache_dir so partial progress is never lost
+                if cache_dir and it["cid"]:
+                    try:
+                        cdir = os.path.join(cache_dir, it["cid"])
+                        os.makedirs(cdir, exist_ok=True)
+                        shutil.copy2(built, os.path.join(cdir, os.path.basename(built)))
+                        for ext in (".mtl", ".png"):
+                            src_e = built[:-4] + ext
+                            if os.path.isfile(src_e):
+                                shutil.copy2(src_e, os.path.join(cdir, os.path.basename(src_e)))
+                    except Exception:
+                        pass
+                stage_outputs.append((it, built))
+
+        for it, built in stage_outputs:
+            qa = audit_reconstructed_object_3d(built, it["target_dims_mm"], reference_crop_rgba=it["best_crop"])
+            raw_score = float(qa.get("filter_score", 0.5))
+            if m_id == "silhouette":
+                rank_score = max(0.0, raw_score - 0.18)
+            elif m_id == "gemini3d" and not it["is_prismatic"]:
+                rank_score = max(0.0, raw_score - 0.14)
+            else:
+                rank_score = raw_score
+            it["candidates"].append({
+                "id": m_id,
+                "label": m_label,
+                "path": built,
+                "url": f"/data/models/{os.path.basename(built)}",
+                "score": round(raw_score, 3),
+                "rank_score": round(rank_score, 3),
+            })
+
         # Immediately free GPU VRAM & CPU RAM before loading the next heavy 3D model!
-        if is_gpu_heavy:
+        if is_gpu_heavy and to_run:
             unload_3d_plugins()
 
     results_map: Dict[str, Tuple[Optional[str], str]] = {}
