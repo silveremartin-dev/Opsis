@@ -41,7 +41,7 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
   * **`gemini3d`**: Procedural connected `Y-up` CAD via **`gemini-3.5-flash`** (`opsis/gemini_3d_builder.py`, zero GPU, ≤ 16k faces) + 6-face photographic texture bake.
   * **`hybrid`**: Automatically routes geometric/prismatic objects (boxes, cards, bottles, scales) to **`gemini3d` (`gemini-3.5-flash`)** and organic/complex objects (controllers, consoles, padlocks, kettles) to **`Hunyuan3D`**.
   * **`compare`**: Generates **both** `*_hunyuan3d.obj` and `*_gemini3d.obj` side-by-side, grades both with **3D Auto-QA** (`opsis/mesh_qa.py`), promotes the winner, and enables live **A/B switching in Opsis Studio**.
-  * All modes run `pyfqmr` decimation (≤ 16,000 triangles), `CoACD` convex hull export (`*_collision.obj`), and persistent **local + Colab stage caching** (`data/clip_cache/` or `MyDrive/Opsis_Clip_Cache`).
+  * All modes run `pyfqmr` decimation (≤ 16,000 triangles), `CoACD` convex hull export (`*_collision.obj`), and persistent **local + Colab stage caching** (`data/clip_cache/` or `MyDrive/Developpement/DonneesProjets/Opsis_Clip_Cache`).
 
 ---
 
@@ -105,7 +105,7 @@ Opsis/
 │   ├── ROADMAP.md                         # Milestones & evolution
 │   └── benchmarks/                        # Machine-readable benchmark JSON outputs
 ├── notebooks/
-│   └── opsis_object_extraction_gpu.ipynb  # Autonomous Colab GPU extractor (`MyDrive/Opsis_*`)
+│   └── opsis_object_extraction_gpu.ipynb  # Autonomous Colab GPU extractor (`MyDrive/Developpement/DonneesProjets/Opsis_*`)
 ├── scripts/
 │   ├── opsis_cli.py                       # Headless Video-to-3D-Object CLI (--has-hands / --no-hands)
 │   └── benchmark_opsis.py                 # Reproducible Opsis benchmark runner
