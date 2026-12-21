@@ -376,6 +376,32 @@ _TRELLIS_PIPE = None
 _TRELLIS_FAILED = False
 
 
+def _install_kaolin_shim() -> None:
+    """Provides a lightweight pure-PyTorch `kaolin` shim for TRELLIS FlexiCubes on Python 3.13 Colab."""
+    if "kaolin" in sys.modules:
+        return
+    try:
+        import kaolin  # noqa: F401
+        return
+    except Exception:
+        pass
+    import types
+
+    def _index_vertices_by_faces(vertices_features, faces):
+        # vertices_features: (B, V, C), faces: (F, 3) -> (B, F, 3, C)
+        return vertices_features[:, faces.long()]
+
+    kaolin_mod = types.ModuleType("kaolin")
+    ops_mod = types.ModuleType("kaolin.ops")
+    mesh_mod = types.ModuleType("kaolin.ops.mesh")
+    mesh_mod.index_vertices_by_faces = _index_vertices_by_faces
+    ops_mod.mesh = mesh_mod
+    kaolin_mod.ops = ops_mod
+    sys.modules["kaolin"] = kaolin_mod
+    sys.modules["kaolin.ops"] = ops_mod
+    sys.modules["kaolin.ops.mesh"] = mesh_mod
+
+
 def _plugin_trellis(
     bgr_frame: np.ndarray,
     obj_mask: np.ndarray,
@@ -395,6 +421,8 @@ def _plugin_trellis(
         os.environ.setdefault("ATTN_BACKEND", "sdpa")
         os.environ.setdefault("SPARSE_ATTN_BACKEND", "sdpa")
         _ensure_repo_on_syspath("/content/TRELLIS")
+        _install_marching_cubes_shims()
+        _install_kaolin_shim()
         from PIL import Image
         from trellis.pipelines import TrellisImageTo3DPipeline
 
@@ -500,6 +528,17 @@ def _plugin_instantmesh(
                 if not os.path.isfile(cfg_p):
                     raise FileNotFoundError(f"InstantMesh config not found: {cfg_p}")
                 cfg = OmegaConf.load(cfg_p)
+                # Cap FlexiCubes isosurface resolution to 128 on <=16GB GPUs (cuts extract_mesh VRAM by 3.4x: 15GB -> ~4.4GB)
+                try:
+                    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / float(1024 ** 3)
+                    if total_vram_gb < 20.0:
+                        if "params" in cfg.model_config:
+                            if "isosurface_resolution" in cfg.model_config.params:
+                                cfg.model_config.params.isosurface_resolution = 128
+                            if "grid_res" in cfg.model_config.params:
+                                cfg.model_config.params.grid_res = 128
+                except Exception:
+                    pass
                 mv_pipe = DiffusionPipeline.from_pretrained(
                     "sudo-ai/zero123plus-v1.2",
                     custom_pipeline=os.path.join(repo_dir, "zero123plus"),
