@@ -450,8 +450,10 @@ def _plugin_trellis(
                 return None
             pil_imgs = [_make_square_padded_rgb(p0, bg_color=(255, 255, 255), size=512, pad_ratio=0.12)]
         if _TRELLIS_PIPE is None:
+            from huggingface_hub import snapshot_download
             print("  [3D-PLUGIN:trellis] Loading Microsoft TRELLIS on CUDA GPU...", flush=True)
-            _TRELLIS_PIPE = TrellisImageTo3DPipeline.from_pretrained("JeffreyXiang/TRELLIS-image-large")
+            local_dir = snapshot_download("microsoft/TRELLIS-image-large")
+            _TRELLIS_PIPE = TrellisImageTo3DPipeline.from_pretrained(local_dir)
             _TRELLIS_PIPE.cuda()
         else:
             _TRELLIS_PIPE.cuda()
@@ -623,7 +625,9 @@ def _plugin_instantmesh(
                 del imgs_t, cams
                 torch.cuda.empty_cache()
                 mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
-                verts_m, faces_m = mesh_raw[0].float().cpu().numpy(), mesh_raw[1].cpu().numpy()
+                v0, f0 = mesh_raw[0], mesh_raw[1]
+                verts_m = v0.detach().float().cpu().numpy() if hasattr(v0, "detach") else np.asarray(v0, dtype=np.float32)
+                faces_m = f0.detach().cpu().numpy() if hasattr(f0, "detach") else np.asarray(f0, dtype=np.int64)
                 del planes, mesh_raw
             lrm.to("cpu")
 
