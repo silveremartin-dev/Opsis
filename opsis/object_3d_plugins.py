@@ -543,14 +543,17 @@ def _plugin_instantmesh(
             imgs_t = torch.stack(views, dim=0).unsqueeze(0).to("cuda", dtype=torch.float16)
             cams = get_zero123plus_input_cameras(batch_size=1, radius=4.0).to("cuda", dtype=torch.float16)
 
-            # Stage 2: LRM FlexiCubes mesh extraction in FP16 autocast on GPU, then offload to CPU
+            # Stage 2: LRM forward_planes in FP16 autocast (fits T4 15GB), then FlexiCubes extract_mesh in FP32
+            # (FlexiCubes index_add_ requires Float32 source matching its Float32 accumulator).
             lrm.to("cuda")
             if getattr(lrm, "geometry", None) is None or not getattr(lrm, "_fc_ready", False):
                 lrm.init_flexicubes_geometry("cuda", fovy=30.0)
                 lrm._fc_ready = True
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
-                planes = lrm.forward_planes(imgs_t, cams)
+            with torch.no_grad():
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    planes = lrm.forward_planes(imgs_t, cams)
                 del imgs_t, cams
+                planes = planes.float()
                 torch.cuda.empty_cache()
                 mesh_raw = lrm.extract_mesh(planes, use_texture_map=False)
                 verts_m, faces_m = mesh_raw[0].float().cpu().numpy(), mesh_raw[1].cpu().numpy()
