@@ -1,0 +1,28 @@
+{
+  "id": "yt_KMZAdG07tCQ_shot1_0s_10s",
+  "clip_id": "yt_KMZAdG07tCQ_shot1_0s_10s",
+  "video_url": "/data/clips/yt_KMZAdG07tCQ_shot1_0s_10s.mp4",
+  "source_url": "",
+  "workpiece": "Victorinox Swiss Army Knife Collectors Society presentation box",
+  "has_hands": true,
+  "duration_sec": 10.5,
+  "fps": 30.0,
+  "total_frames": 315,
+  "obj_url": "/data/models/yt_KMZAdG07tCQ_shot1_0s_10s_workpiece.obj",
+  "yield_audit": {
+    "status": "CERTIFIED",
+    "filter_score": 0.643,
+    "mesh_present": true,
+    "num_vertices": 240,
+    "num_faces": 120,
+    "rejection_reasons": [],
+    "checks": {
+      "geometry_valid": true,
+      "watertight": false,
+      "dim_accuracy": 1.0,
+      "vlm_coherence": 1.0,
+      "silhouette_iou": 0.29,
+      "multiview_coverage": 0.25
+    }
+  }
+}

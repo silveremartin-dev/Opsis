@@ -1,0 +1,28 @@
+{
+  "id": "yt_StZCIDBKI-A_shot1_0s_39s",
+  "clip_id": "yt_StZCIDBKI-A_shot1_0s_39s",
+  "video_url": "/data/clips/yt_StZCIDBKI-A_shot1_0s_39s.mp4",
+  "source_url": "",
+  "workpiece": "American Lock 1100 Padlock",
+  "has_hands": true,
+  "duration_sec": 39.5,
+  "fps": 30.0,
+  "total_frames": 1185,
+  "obj_url": "/data/models/yt_StZCIDBKI-A_shot1_0s_39s_workpiece.obj",
+  "yield_audit": {
+    "status": "CERTIFIED",
+    "filter_score": 0.782,
+    "mesh_present": true,
+    "num_vertices": 10492,
+    "num_faces": 16000,
+    "rejection_reasons": [],
+    "checks": {
+      "geometry_valid": true,
+      "watertight": false,
+      "dim_accuracy": 1.0,
+      "vlm_coherence": 0.633,
+      "silhouette_iou": 0.919,
+      "multiview_coverage": 0.5
+    }
+  }
+}

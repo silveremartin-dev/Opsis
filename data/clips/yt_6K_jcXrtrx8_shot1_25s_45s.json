@@ -1,0 +1,28 @@
+{
+  "id": "yt_6K_jcXrtrx8_shot1_25s_45s",
+  "clip_id": "yt_6K_jcXrtrx8_shot1_25s_45s",
+  "video_url": "/data/clips/yt_6K_jcXrtrx8_shot1_25s_45s.mp4",
+  "source_url": "",
+  "workpiece": "PS5 DualSense Controller",
+  "has_hands": true,
+  "duration_sec": 20.02,
+  "fps": 23.98,
+  "total_frames": 480,
+  "obj_url": "/data/models/yt_6K_jcXrtrx8_shot1_25s_45s_workpiece.obj",
+  "yield_audit": {
+    "status": "CERTIFIED",
+    "filter_score": 0.841,
+    "mesh_present": true,
+    "num_vertices": 10828,
+    "num_faces": 16000,
+    "rejection_reasons": [],
+    "checks": {
+      "geometry_valid": true,
+      "watertight": false,
+      "dim_accuracy": 1.0,
+      "vlm_coherence": 1.0,
+      "silhouette_iou": 0.934,
+      "multiview_coverage": 0.5
+    }
+  }
+}
