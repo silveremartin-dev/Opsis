@@ -578,6 +578,13 @@ def _plugin_instantmesh(
                 mv_pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(
                     mv_pipe.scheduler.config, timestep_spacing="trailing"
                 )
+                # Load InstantMesh's official white-background fine-tuned Zero123++ UNet
+                # (without this, stock Zero123++ outputs gray backgrounds that LRM turns into cubes!).
+                unet_ckpt = hf_hub_download("TencentARC/InstantMesh", "diffusion_pytorch_model.bin")
+                unet_sd = torch.load(unet_ckpt, map_location="cpu", weights_only=False)
+                mv_pipe.unet.load_state_dict(unet_sd, strict=True)
+                del unet_sd
+                gc.collect()
                 lrm = instantiate_from_config(cfg.model_config)
                 ckpt_p = hf_hub_download("TencentARC/InstantMesh", "instant_mesh_large.ckpt")
                 ckpt_raw = torch.load(ckpt_p, map_location="cpu", weights_only=False)
@@ -914,6 +921,25 @@ def reconstruct_batch_all_models(
 
     if not prepared:
         return {}
+
+    # One-time automatic cleanup of legacy gray-background InstantMesh cube caches (preserves all other 5 models)
+    if cache_dir and os.path.isdir(cache_dir):
+        v2_marker = os.path.join(cache_dir, ".instantmesh_whitebg_v2")
+        if not os.path.isfile(v2_marker):
+            import glob as _glob
+            removed = 0
+            for old_f in _glob.glob(os.path.join(cache_dir, "*", "*_instantmesh.*")):
+                try:
+                    os.remove(old_f)
+                    removed += 1
+                except Exception:
+                    pass
+            try:
+                open(v2_marker, "w").write("whitebg_unet_v2\n")
+            except Exception:
+                pass
+            if removed:
+                print(f"  [CACHE] Cleared {removed} legacy gray-bg InstantMesh cache file(s) for white-bg UNet upgrade.", flush=True)
 
     model_stages = [
         ("hunyuan3d", "Hunyuan3D-2mv / 2mini", True, lambda it, p: (
