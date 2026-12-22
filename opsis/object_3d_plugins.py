@@ -450,19 +450,34 @@ def _plugin_trellis(
                 return None
             pil_imgs = [_make_square_padded_rgb(p0, bg_color=(255, 255, 255), size=512, pad_ratio=0.12)]
         if _TRELLIS_PIPE is None:
+            import json as _json
             from huggingface_hub import snapshot_download
-            print("  [3D-PLUGIN:trellis] Loading Microsoft TRELLIS on CUDA GPU...", flush=True)
+            print("  [3D-PLUGIN:trellis] Loading Microsoft TRELLIS (mesh-only, no Gaussian Splatting) on CUDA GPU...", flush=True)
             local_dir = snapshot_download("microsoft/TRELLIS-image-large")
-            _TRELLIS_PIPE = TrellisImageTo3DPipeline.from_pretrained(local_dir)
+            # Build a lightweight mesh-only staging dir stripping `slat_decoder_gs` / `slat_decoder_rf`
+            # so TRELLIS never imports `diff_gaussian_rasterization` and saves ~3 GB VRAM on T4.
+            stage_dir = "/tmp/trellis_mesh_only"
+            os.makedirs(stage_dir, exist_ok=True)
+            ckpts_link = os.path.join(stage_dir, "ckpts")
+            if not os.path.exists(ckpts_link):
+                os.symlink(os.path.join(local_dir, "ckpts"), ckpts_link)
+            with open(os.path.join(local_dir, "pipeline.json"), "r", encoding="utf-8") as f:
+                cfg_j = _json.load(f)
+            models_dict = cfg_j.get("args", {}).get("models", {})
+            for drop_k in ("slat_decoder_gs", "slat_decoder_rf"):
+                models_dict.pop(drop_k, None)
+            with open(os.path.join(stage_dir, "pipeline.json"), "w", encoding="utf-8") as f:
+                _json.dump(cfg_j, f, indent=2)
+            _TRELLIS_PIPE = TrellisImageTo3DPipeline.from_pretrained(stage_dir)
             _TRELLIS_PIPE.cuda()
         else:
             _TRELLIS_PIPE.cuda()
         if len(pil_imgs) >= 2 and hasattr(_TRELLIS_PIPE, "run_multi_image"):
             print(f"  [3D-PLUGIN:trellis] Running Microsoft TRELLIS native multi-view ({len(pil_imgs)} views)...", flush=True)
-            outputs = _TRELLIS_PIPE.run_multi_image(pil_imgs, seed=1)
+            outputs = _TRELLIS_PIPE.run_multi_image(pil_imgs, seed=1, formats=["mesh"])
         else:
             print("  [3D-PLUGIN:trellis] Running Microsoft TRELLIS 360-deg Image-to-3D...", flush=True)
-            outputs = _TRELLIS_PIPE.run(pil_imgs[0], seed=1)
+            outputs = _TRELLIS_PIPE.run(pil_imgs[0], seed=1, formats=["mesh"])
         mesh_out = outputs["mesh"][0].to_trimesh()
         print(f"  [OK] TRELLIS 360-deg mesh generated ({len(mesh_out.vertices)} verts)!", flush=True)
         res = _rescale_and_export_3d_mesh(mesh_out, bgr_frame, obj_mask, target_dims_mm, out_obj_path)
