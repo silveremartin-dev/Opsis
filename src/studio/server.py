@@ -525,3 +525,82 @@ async def api_discover_objects(req: ExtractRequest):
             for tr in tracks
         ],
     }
+
+
+# ── Phase 8: Cross-Video Canonical 3D Object Library API (Opsis Studio & Praxis) ──
+
+@app.get("/api/library")
+async def api_library_list(q: str = "", family: str = ""):
+    """Lists all canonical 3D objects in the cross-video Object Library (auto-syncs if empty)."""
+    from opsis.object_library import CanonicalObjectLibrary
+
+    lib = CanonicalObjectLibrary()
+    if not lib.objects:
+        lib.sync_from_processed(DATA_PROCESSED_DIR, DATA_MODELS_DIR)
+    items = lib.search(query=q, family=family)
+    families = sorted({(e.get("semantic_family") or "rigid_object") for e in lib.objects.values()})
+    return {
+        "count": len(items),
+        "total_canonical": len(lib.objects),
+        "total_videos": len(lib.videos),
+        "families": families,
+        "praxis_lookup_endpoint": "/api/library/lookup?q=<object_name>",
+        "objects": items,
+    }
+
+
+@app.get("/api/library/lookup")
+async def api_library_lookup(q: str):
+    """Canonical object lookup endpoint for Praxis or external robotics/3D consumers."""
+    from opsis.object_library import CanonicalObjectLibrary
+
+    lib = CanonicalObjectLibrary()
+    if not lib.objects:
+        lib.sync_from_processed(DATA_PROCESSED_DIR, DATA_MODELS_DIR)
+    match = lib.lookup_object(q)
+    return {
+        "query": q,
+        "found": match is not None,
+        "object": match,
+        "export_zip_url": f"/api/library/export/{match['object_key']}.zip" if match else None,
+    }
+
+
+@app.post("/api/library/sync")
+async def api_library_sync():
+    """Rescans all processed clips and updates the canonical 3D Object Library."""
+    from opsis.object_library import CanonicalObjectLibrary
+
+    lib = CanonicalObjectLibrary()
+    stats = lib.sync_from_processed(DATA_PROCESSED_DIR, DATA_MODELS_DIR)
+    return {"status": "ok", **stats}
+
+
+@app.get("/api/library/assets/{object_key}/{filename}")
+async def api_library_asset(object_key: str, filename: str):
+    """Serves canonical `.obj`, `.mtl`, `.png`, or `_collision.obj` files from the Object Library."""
+    from opsis.object_library import DEFAULT_LIBRARY_DIR
+
+    safe_key = os.path.basename(object_key)
+    safe_fn = os.path.basename(filename)
+    path = os.path.join(DEFAULT_LIBRARY_DIR, "assets", safe_key, safe_fn)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail=f"Library asset not found: {safe_key}/{safe_fn}")
+    return FileResponse(path)
+
+
+@app.get("/api/library/export/{object_key}.zip")
+async def api_library_export_zip(object_key: str):
+    """Exports a self-contained Praxis-ready `.zip` pack for a single canonical 3D object."""
+    from opsis.object_library import CanonicalObjectLibrary
+
+    lib = CanonicalObjectLibrary()
+    res = lib.export_object_zip_bytes(os.path.basename(object_key))
+    if not res:
+        raise HTTPException(status_code=404, detail=f"Object not found in library: {object_key}")
+    fname, payload = res
+    return StreamingResponse(
+        io.BytesIO(payload),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )

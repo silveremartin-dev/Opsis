@@ -1194,6 +1194,8 @@ def process_video_shots(
         from opsis.object_3d_plugins import get_last_variant_scores, reconstruct_batch_all_models, reconstruct_object_3d_multiview
 
         # Gather all pending reconstruction jobs across all clips first
+        from opsis.object_library import CanonicalObjectLibrary
+        obj_library = CanonicalObjectLibrary()
         pending_jobs: List[Dict] = []
         for st in states:
             cid = st["clip_id"]
@@ -1211,6 +1213,19 @@ def process_video_shots(
                             st["obj_url_out"] = rel_url
                             st["mesh_solver_used"] = it["mesh_solver"]
                         continue
+                # Phase 8 Branch (2): Reuse canonical 3D object from cross-video library if already known
+                if not force_recompute and not getattr(process_video_shots, "_force_reconstruct", False):
+                    lib_hit = obj_library.lookup_object(it["name"], dims_mm=it["dims"])
+                    if lib_hit is not None:
+                        copied = obj_library.copy_canonical_mesh_to(lib_hit, out_obj_p)
+                        if copied and os.path.isfile(out_obj_p):
+                            it["obj_url"] = rel_url
+                            it["mesh_solver"] = f"canonical_library ({lib_hit['object_key']})"
+                            if is_primary:
+                                st["obj_url_out"] = rel_url
+                                st["mesh_solver_used"] = it["mesh_solver"]
+                            print(f"  [LIBRARY HIT] '{it['name']}' -> reused canonical 3D mesh '{lib_hit['object_key']}' (0 GPU work)", flush=True)
+                            continue
                 if not it["crops"]:
                     continue
                 ordered_crops = (
@@ -1269,6 +1284,27 @@ def process_video_shots(
                     it["mesh_variants_scored"] = get_last_variant_scores(out_obj_p)
                     it["collision_obj_path"] = export_coacd_collision_parts(out_obj_p)
                     _save_cached_3d_mesh(cid, cache_dir, suffix=mesh_suffix)
+                    try:
+                        _vs = it.get("mesh_variants_scored") or []
+                        _qa = float(_vs[0].get("score", 0.75)) if _vs else 0.75
+                        obj_library.register_object(
+                            name=it["name"],
+                            obj_path=out_obj_p,
+                            dims_mm=it["dims"],
+                            mass_g=float(it.get("mass_g", 100.0)),
+                            material=getattr(it.get("spec"), "material", "rigid"),
+                            mesh_solver=it["mesh_solver"],
+                            qa_score=_qa,
+                            gemini_model=str((it.get("vm") or {}).get("gemini_model") or ""),
+                            clip_id=cid,
+                            role="workpiece" if is_primary else "tool",
+                            frame_appear=int(getattr(it.get("track"), "frame_appear", 0)),
+                            frame_disappear=int(getattr(it.get("track"), "frame_disappear", 0)),
+                            collision_obj_path=it.get("collision_obj_path"),
+                            force_upgrade=bool(getattr(process_video_shots, "_force_reconstruct", False)),
+                        )
+                    except Exception:
+                        pass
                     if is_primary:
                         st["obj_url_out"] = rel_url
                         st["mesh_solver_used"] = it["mesh_solver"]
@@ -1284,6 +1320,10 @@ def process_video_shots(
                     print(f"  - {_k}: {_err}", flush=True)
             else:
                 print("[ALL-3D PLUGIN STATUS] All enabled 3D plugins ran with 0 load failures!", flush=True)
+        except Exception:
+            pass
+        try:
+            obj_library.save()
         except Exception:
             pass
         unload_3d_plugins()
@@ -1521,6 +1561,10 @@ def process_video_shots(
     results = cached_results + results
     if use_gpu:
         unload_florence2()
+        try:
+            obj_library.save()
+        except Exception:
+            pass
         unload_3d_plugins()
 
     # ── PASS 8 (GPU Model 6 — DINOv2 Cross-Cut Re-ID, loaded ONCE) ──
@@ -1631,6 +1675,34 @@ def cmd_export_praxis(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_library(args: argparse.Namespace) -> int:
+    from opsis.object_library import CanonicalObjectLibrary
+
+    lib = CanonicalObjectLibrary()
+    if args.sync:
+        stats = lib.sync_from_processed()
+        print(json.dumps({"action": "sync", **stats}, indent=2))
+        return 0
+    if args.lookup:
+        hit = lib.lookup_object(args.lookup)
+        print(json.dumps({"query": args.lookup, "match": hit}, indent=2))
+        return 0
+    if args.export_zip:
+        res = lib.export_object_zip_bytes(args.export_zip)
+        if not res:
+            print(f"[ERROR] Object key not found in library: {args.export_zip}", file=sys.stderr)
+            return 2
+        fname, data = res
+        out_p = args.out or os.path.join(REPO_ROOT, fname)
+        with open(out_p, "wb") as f:
+            f.write(data)
+        print(json.dumps({"exported": out_p, "bytes": len(data)}, indent=2))
+        return 0
+    items = lib.search(query=args.search or "", family=args.family or "")
+    print(json.dumps({"count": len(items), "objects": items}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="opsis_cli", description="Opsis Headless Video-to-3D-Object Extractor")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1649,6 +1721,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_proc.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Persistent per-clip SHA-256 & stage cache directory (defaults to data/clip_cache; e.g. MyDrive/Opsis_Clip_Cache on Colab)")
     p_proc.add_argument("--no-cache", action="store_true", help="Disable persistent clip & stage caching for this run")
     p_proc.add_argument("--force-recompute", action="store_true", help="Ignore clip cache and recompute all clips from scratch")
+    p_proc.add_argument("--force-reconstruct", action="store_true", help="Bypass canonical Object Library lookup and reconstruct 3D meshes to upgrade catalog quality")
     p_proc.add_argument("--reuse-3d-meshes", action="store_true", help="Reuse cached 3D meshes (primary + secondary) to skip Pass 6 when iterating on VLM/scale/Studio")
     p_proc.set_defaults(func=cmd_process)
 
@@ -1656,6 +1729,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--clip-id", action="append", default=[], help="Specific clip_id(s) to export (defaults to all)")
     p_exp.add_argument("--out-dir", default=os.path.join(REPO_ROOT, "data", "processed", "praxis_packs"), help="Output pack directory")
     p_exp.set_defaults(func=cmd_export_praxis)
+
+    p_lib = sub.add_parser("library", help="Manage or query the Phase 8 cross-video Canonical 3D Object Library")
+    p_lib.add_argument("--sync", action="store_true", help="Index/sync all processed clips into data/object_library/catalog.json")
+    p_lib.add_argument("--lookup", default="", help="Lookup a canonical 3D object by name (used by Praxis / external tools)")
+    p_lib.add_argument("--search", default="", help="Search catalog entries by substring")
+    p_lib.add_argument("--family", default="", help="Filter catalog entries by semantic family")
+    p_lib.add_argument("--export-zip", default="", help="Export a self-contained Praxis-ready .zip pack for an object_key")
+    p_lib.add_argument("--out", default="", help="Output path for --export-zip")
+    p_lib.set_defaults(func=cmd_library)
     return p
 
 

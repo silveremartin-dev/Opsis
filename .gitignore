@@ -62,6 +62,7 @@ data/processed/.studio_meta_cache.json
 data/processed/objects_manifest.json
 /objects_manifest.json
 data/clip_cache/
+data/object_library/
 !data/processed/*.json
 data/processed/dexycb_real_*
 data/processed/lerobot_dexycb_dataset/
