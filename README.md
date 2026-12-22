@@ -70,17 +70,23 @@ Visual benchmark comparing **6 competing 3D generators** (`Hunyuan3D-2mv / 2mini
 
 ![Opsis 6-Model 3D Benchmark Contact Sheet](docs/images/opsis_3d_contact_sheet.png)
 
-### Launch Opsis Studio
-A **3-clip showcase mini-pack** (*PS5 DualSense Edge*, *Victorinox Club Knife*, *American Lock 1100*) is bundled directly in Git so Opsis Studio works out of the box after `git clone`. To download the full **20-clip / 49-object corpus** from GitHub Releases (`v1.0-demo-corpus`):
+### Launch Opsis Studio & Download Full 20-Clip Demo Corpus
+
+* **Instant 3-Clip Showcase (included in Git)**: A fresh `git clone` already contains **3 ready-to-play clips** (*PS5 DualSense Edge*, *Victorinox Club Knife*, *American Lock 1100*) with trajectories and textured 3D meshes so Opsis Studio launches immediately with zero setup.
+* **Full 20-Clip / 49-Object Corpus (GitHub Release [`v1.0-demo-corpus`](https://github.com/silveremartin-dev/Opsis/releases/tag/v1.0-demo-corpus), `316.7 MB`)**: Download and extract all 20 YouTube clips, multi-model 3D meshes, CoACD collision hulls, and the Phase 8 Canonical 3D Object Library in one command:
 ```bash
 python scripts/download_demo_bundle.py
 ```
-* **Windows**: Double-click `start_web_browser.bat`
-* **Linux / macOS**: Run `./start_web_browser.sh`
-* **Python CLI**:
+*(Optional flags: `--tag v1.0-demo-corpus`, `--dest <folder>`)*
+
+* **Start Opsis Studio**:
+  * **Windows**: Double-click `start_web_browser.bat`
+  * **Linux / macOS**: Run `./start_web_browser.sh`
+  * **Python CLI**:
 ```bash
 python src/studio/run.py 8065
 ```
+Then open **`http://127.0.0.1:8065`** in your browser.
 
 ---
 
