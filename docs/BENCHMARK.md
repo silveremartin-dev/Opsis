@@ -24,9 +24,22 @@ Evaluates how accurately `solve_scene_relative_scales` recovers the physical dim
 
 ---
 
-## 2. Real Reconstructed 3D Asset Corpus Audit (`data/models/*.obj`)
+## 2. 6-Model 3D Generator Competition & 20-Clip Corpus Audit
 
-Evaluates **36 real GPU-reconstructed 3D object meshes** (`18` **Hunyuan3D-2mini** + `18` **SF3D** across curated YouTube clips) using Opsis's automated 3D quality gate (`audit_reconstructed_object_3d` in `opsis/mesh_qa.py`):
+Across **20 curated YouTube clips** (**49 canonical 3D objects** indexed in the Phase 8 `CanonicalObjectLibrary`, **`20 / 20` clips Auto-QA Certified**, `0` quarantined), we benchmarked **6 competing 3D generators** side-by-side on identical SAM-2.1 cutouts (see `docs/images/opsis_3d_contact_sheet.png`):
+
+| 3D Generator | Strengths Observed | Role in Opsis |
+| :--- | :--- | :--- |
+| **Hunyuan3D-2mini** | Highest geometric fidelity on organic & complex objects (`DualSense 80%`, `Victorinox Knife 86%`, `American Lock 87%`, `Lockwood Cylinder 80%`, `Nintendo Switch 83%`) | **Primary Default (`duo`)** |
+| **TripoSG** | Crisp hard-surface geometry & complete mechanical loops (`American Lock` shackle, `keys`, `DualSense 76%`, `Victorinox 73%`) | **Co-Primary / Mutual Fallback (`duo`)** |
+| **Gemini 3D CAD** | Cleanest sharp edges for prismatic packaging boxes (`DualSense Box 83%`, `GAN Cube Box 87%`) & occluded objects | **Optional / Prismatic Fallback** |
+| **InstantMesh (EasyHOI)** | Verified with official white-bg Zero123++ UNet (`DualSense 73%`, `Victorinox 72%`); older 320px generation yields thinner/less detailed meshes than Hunyuan3D/TripoSG | **Optional (`all_models`)** |
+| **TripoSR / SF3D** | Ultra-fast baseline (`< 2s`), noisier surface detail on complex props | **Optional Fallback** |
+| **Sculpted Silhouette** | Deterministic CPU relief baseline (penalized `-0.18` in ranking so it never overrides true 360° GPU meshes) | **Offline CPU Fallback** |
+
+### Legacy 36-Mesh Quantitative Audit (`data/models/*.obj`)
+
+Evaluates **36 real GPU-reconstructed 3D object meshes** (`18` **Hunyuan3D-2mini** + `18` **SF3D**) using Opsis's automated 3D quality gate (`audit_reconstructed_object_3d` in `opsis/mesh_qa.py`):
 
 | 3D Generator Backend | Meshes Audited | Auto-QA Certified | Mean QA Score | Mean Metric Dim Accuracy | Mean Triangles |
 | :--- | :---: | :---: | :---: | :---: | :---: |

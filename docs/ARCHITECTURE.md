@@ -14,10 +14,10 @@ flowchart TD
     B --> C["Stage 1: Full-Video 1-FPS Gemini Vision (gemini-3.5-flash-lite) + YouTube oEmbed Titles"]
     C --> D["Stage 2: Continuous Frame-by-Frame Tracking (SAM-2.1 + LK Optical Flow) & Per-Object Depth-Pro"]
     D --> E["Stage 3: Multi-View Orbit Inversion (VGGT-1B / OpenCV SfM) & Global Relative Metric Scale Graph (WLS)"]
-    E --> F["Stage 4: 3D Mesh Reconstruction (Hunyuan3D-2mini/2mv | Gemini 3.5 Flash CAD | Hybrid | Compare A/B) + 6-Face Bake + pyfqmr + CoACD"]
-    F --> G["Stage 5: Visibility-Gated 2D/3D Sync, EasyHOI/HOLD Contact Refinement & 3D Auto-QA"]
-    G --> H["Stage 6: Cross-Cut Visual + Semantic Re-ID (DINOv2 / HSV-Lab) & Persistent Stage Cache"]
-    H --> I["Outputs: .obj/.mtl/.png + *_collision.obj + trajectory.json + Studio .zip Bundle -> Praxis"]
+    E --> F["Stage 4: Lean 3D Duo (Hunyuan3D-2mini + TripoSG mutual fallback, or all_models) + Isotropic Scaling + 6-Face Bake + pyfqmr + Fast CoACD"]
+    F --> G["Stage 5: Shared Metric Scene Depth Plane, Visibility-Gated 2D/3D Sync, EasyHOI/HOLD Contact Refinement & 3D Auto-QA"]
+    G --> H["Stage 6: Cross-Cut Re-ID (DINOv2), Per-Model Cache & Phase 8 Canonical 3D Object Library"]
+    H --> I["Outputs: .obj/.mtl/.png + *_collision.obj + trajectory.json + Studio Library API & .zip Bundle -> Praxis"]
 ```
 
 ---
@@ -48,7 +48,8 @@ flowchart TD
 | **Camera Optics & Depth** | Apple `Depth-Pro` (multi-keyframe per-object depth) | Frame-0 `Depth-Pro` | Standard pinhole intrinsics | `opsis/grounded_sam2_detector.py` |
 | **Multi-View Inversion** | Meta/Oxford `VGGT-1B` | Naver `MASt3R` | OpenCV SIFT/ORB + RANSAC Essential Matrix SfM | `opsis/multiview_geometry.py` |
 | **Global Metric Scale** | Protected Gemini/Web Product Specs + Depth-Pro + Co-Visibility WLS Graph | Hand-Ruler Arbitrator | Pinhole + VLM prior | `opsis/metric_scale_graph.py` |
-| **3D Mesh Generation** | `Hunyuan3D-2mv` / `2mini` **OR** `gemini3d` (`gemini-3.5-flash` connected CAD) · `hybrid` · `compare` | `SF3D` / `TripoSR` | `gemini3d` (`gemini-3.5-flash`) → Tier-2 Silhouette | `opsis/object_3d_plugins.py`, `opsis/gemini_3d_builder.py` |
+| **3D Mesh Generation** | **`duo` default**: `Hunyuan3D-2mini` + `TripoSG` (model-by-model, mutual fallback, per-model cache) | `InstantMesh` (white-bg UNet), `TripoSR/SF3D`, `TRELLIS` (mesh-only) | `Gemini 3D CAD` (`gemini-3.5-flash-lite`) → Tier-2 Silhouette | `opsis/object_3d_plugins.py`, `opsis/gemini_3d_builder.py` |
+| **Canonical Object Library** | Cross-video `CanonicalObjectLibrary` (3-branch intake: video hit / object hit / reconstruct + upgrade) | — | Same (CPU + Studio `/api/library/lookup`) | `opsis/object_library.py` |
 | **Mesh Optimization** | `pyfqmr` Fast Quadric Decimation + `CoACD` Convex Hulls | NumPy voxel decimation | Same | `opsis/object_mesh_3d_gen.py` |
 | **Texture Baking** | Pose-Aware 6-Face Multi-View UV Atlas | Standard 6-Face UV Atlas | Planar 1:1 UV texture | `opsis/object_solver.py` |
 | **6-DoF & HOI Refinement** | `FoundationPose` + EasyHOI/HOLD Contact-SDF Refiner | `solvePnPRansac` + Pinhole Lifter | Smooth keyframe interpolation | `opsis/object_6dof_tracker.py`, `opsis/hoi_contact_refiner.py` |
@@ -74,7 +75,9 @@ Opsis/
 │   ├── scene_object_registry.py     # Multi-object registry, semantic deduplication & lifecycles
 │   ├── grounded_sam2_detector.py    # GroundingDINO + multi-keyframe per-object Depth-Pro
 │   ├── sam2_object_reconstructor.py # SAM-2 video mask propagation & secondary object 3D builder
-│   ├── object_3d_plugins.py         # Hunyuan3D-2mv / 2mini, SF3D/TripoSR, TripoSG, TRELLIS, CAD
+│   ├── object_3d_plugins.py         # Lean duo (Hunyuan3D-2mini + TripoSG), InstantMesh, TripoSR/SF3D, TRELLIS, per-model cache
+│   ├── object_library.py            # Phase 8 cross-video Canonical 3D Object Library & 3-branch intake API
+│   ├── praxis_bridge.py             # Phase 7 zero-friction Opsis -> Praxis object pack exporter
 │   ├── object_mesh_3d_gen.py        # pyfqmr quadric decimation, CoACD collision export, Tier-2 relief
 │   ├── object_6dof_tracker.py       # FoundationPose / BundleSDF / PnP 6-DoF tracking
 │   ├── hoi_contact_refiner.py       # EasyHOI / HOLD contact attraction + SDF non-penetration refiner

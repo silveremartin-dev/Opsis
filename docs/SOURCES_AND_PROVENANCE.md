@@ -30,10 +30,11 @@ Opsis follows a pragmatic integration philosophy, combining open-source state-of
 
 | Component | Source Project / Institution | License / Terms | Role in Opsis |
 | :--- | :--- | :--- | :--- |
-| **Hunyuan3D-2mv & 2mini** | Tencent (`Tencent/Hunyuan3D-2`) | Tencent Open License | Primary multi-view (`2mv`) and single-view (`2mini`) 360° generative 3D object mesh reconstruction. |
-| **SF3D / TripoSR** | Stability AI (`stable-fast-3d` / `TripoSR`) | Stability Community / MIT | Fast Level-2 fallback 360° Image-to-3D mesh generator. |
-| **TripoSG** | VAST AI Research (`VAST-AI-Research/TripoSG`) | MIT | Optional Level-2 rectified-flow 360° Image-to-3D plugin. |
-| **TRELLIS** | Microsoft Research (`microsoft/TRELLIS`) | MIT | Optional Level-2 structured-latent 3D generation plugin. |
+| **Hunyuan3D-2mv & 2mini** | Tencent (`Tencent/Hunyuan3D-2`) | Tencent Open License | Primary default 360° generative 3D object mesh reconstruction (`duo` mode). |
+| **TripoSG** | VAST AI Research (`VAST-AI-Research/TripoSG`) | MIT | Co-primary / mutual fallback rectified-flow 360° Image-to-3D generator (`duo` mode). |
+| **InstantMesh (Zero123++ + LRM)** | Tencent ARC (`TencentARC/InstantMesh`) | Apache 2.0 | Optional single-frame 3D plugin (white-background Zero123++ UNet + FlexiCubes LRM, used in EasyHOI). |
+| **SF3D / TripoSR** | Stability AI (`stable-fast-3d` / `TripoSR`) | Stability Community / MIT | Optional fast Level-2 fallback 360° Image-to-3D mesh generator. |
+| **TRELLIS** | Microsoft Research (`microsoft/TRELLIS`) | MIT | Optional Level-2 structured-latent multi-view 3D generation plugin (mesh-only mode). |
 | **VGGT-1B** | Meta AI & University of Oxford (`facebookresearch/vggt`, CVPR 2025) | VGGT License | Feed-forward multi-view camera pose & dense 3D pointmap inversion from harvested object crops. |
 | **MASt3R** | Naver Labs Europe (`naver/mast3r`) | CC-BY-NC-SA 4.0 | Secondary pairwise dense 3D pointmap matching fallback. |
 | **DINOv2 (`dinov2-small`)** | Meta AI (`facebook/dinov2-small`) | Apache 2.0 | Self-supervised visual embeddings for cross-cut physical object re-identification. |

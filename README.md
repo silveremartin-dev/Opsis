@@ -47,10 +47,16 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
 ## Opsis Studio — 3-Pane Interactive 2D/3D Object Laboratory
 
 Opsis Studio provides a lightweight, focused 3-pane web inspector (`http://127.0.0.1:8065`):
-* **Header Bar**: Clip switcher, YouTube source link, global **`Quarantine`** dropdown, and **`? Help & About`**.
+* **Header Bar**: Clip switcher, YouTube source link, **`📚 Library (N)`** Cross-Video Canonical 3D Object Library modal (with search, family filters, source video links, `.obj` preview, and one-click **`⬇ Praxis Pack (.zip)`** export + `/api/library/lookup?q=...`), global **`Quarantine`** dropdown, and **`? Help & About`**.
 * **Left Pane**: `Video & Objects` (synchronized video + live active objects + toggleable 2D bbox overlay) | `Scene Info` (`Hands Detected in Scene`, YouTube link, **Camera Optics & Depth Priors**, Quarantine reasons) | **`Objects Infos`** (interactive 3-button mouse 3D previews, per-object **`3D Model:` scored dropdown** switching live between `Hunyuan3D-2mini`, `TripoSG`, `TripoSR/SF3D`, `Gemini 3D CAD`, and `Silhouette`, exact **Gemini Flash model version**, and `[frame_appear, frame_disappear]` ranges).
 * **Center Pane**: Three.js 3D viewport with floating **3D object labels**, Raycaster click-to-identify, auto-framed camera distance, and **camera-consistent shared metric depth plane** so interacting objects (e.g., key approaching padlock) stay aligned in 3D.
 * **Right Pane**: Metric scale, **Gemini Model** & **3D Engine** audit + one-click per-shot / all-scenes **3D Objects Bundle (`.zip`)** export.
+
+### Textured 3D Reconstruction Gallery (Canonical Object Library)
+
+Real metric, UV-textured 3D assets reconstructed from raw monocular YouTube videos (`Hunyuan3D-2mini` + 6-face photographic texture bake, decimated to ≤ 16k triangles with CoACD collision hulls):
+
+![Opsis Textured 3D Reconstruction Gallery](docs/images/opsis_textured_3d_gallery.png)
 
 ### Live Studio Showcase
 
@@ -86,7 +92,12 @@ python scripts/opsis_cli.py process "https://www.youtube.com/watch?v=StZCIDBKI-A
 # 3. Hand-free local product / turntable video (with automatic multi-cut slicing)
 python scripts/opsis_cli.py process --mp4 product_tour.mp4 --no-hands --slice-cuts --out-dir ./opsis_out
 
-# 4. Run the reproducible Opsis benchmark suite & unit tests
+# 4. Query or export from the Phase 8 Canonical 3D Object Library (for Praxis or external tools)
+python scripts/opsis_cli.py library --sync
+python scripts/opsis_cli.py library --lookup "American Lock 1100"
+python scripts/opsis_cli.py library --export-zip american_lock_1100_red_padlock
+
+# 5. Run the reproducible Opsis benchmark suite & unit tests
 python scripts/benchmark_opsis.py
 pytest -v
 ```
