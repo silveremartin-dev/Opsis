@@ -1188,8 +1188,8 @@ def process_video_shots(
             })
             print(f"  [ID+SCALE] {cid}: " + ", ".join(f"{it['name']} ({it['dims']} mm)" for it in dedup_items), flush=True)
 
-    # ── PASS 6 (GPU Model 5 — Run all_models / Hunyuan3D / Gemini 3D across ALL objects in 1 PASS!) ──
-    if (use_gpu or object_3d_plugin in ("gemini3d", "hybrid", "compare", "all_models")) and states:
+    # ── PASS 6 (GPU Model 5 — Run duo / all_models / Hunyuan3D / Gemini 3D across ALL objects in 1 PASS!) ──
+    if (use_gpu or object_3d_plugin in ("gemini3d", "hybrid", "compare", "duo", "all_models")) and states:
         print(f"[BATCH PASS 6/7] Single-pass 3D Reconstruction ({object_3d_plugin}) for ALL primary & secondary objects...", flush=True)
         from opsis.object_3d_plugins import get_last_variant_scores, reconstruct_batch_all_models, reconstruct_object_3d_multiview
 
@@ -1231,14 +1231,17 @@ def process_video_shots(
                     "object_name": it["name"],
                 })
 
-        # In `all_models` mode, run MODEL-BY-MODEL across all objects so only ONE GPU model
-        # occupies CPU/GPU RAM at a time (prevents Colab 12.7 GB CPU RAM SIGKILL OOM!).
+        # In `duo` (default fast mode: Hunyuan3D + TripoSG, one as fallback/competitor to the other)
+        # or `all_models` (full 7-model benchmark), run MODEL-BY-MODEL across all objects so only ONE
+        # GPU model occupies CPU/GPU RAM at a time (prevents Colab 12.7 GB CPU RAM SIGKILL OOM!).
         batch_results: Dict[str, Tuple[Optional[str], str]] = {}
-        if object_3d_plugin == "all_models" and pending_jobs:
+        if object_3d_plugin in ("duo", "all_models") and pending_jobs:
+            enabled = ["hunyuan3d", "triposg"] if object_3d_plugin == "duo" else None
             batch_results = reconstruct_batch_all_models(
                 pending_jobs,
                 cache_dir=cache_dir,
                 force_recompute=force_recompute,
+                enabled_models=enabled,
             )
 
         for job in pending_jobs:
@@ -1246,7 +1249,7 @@ def process_video_shots(
             is_primary, mesh_suffix = job["is_primary"], job["mesh_suffix"]
             out_obj_p, rel_url, valid_ordered = job["out_obj_path"], job["rel_url"], job["crops_rgba"]
             try:
-                if object_3d_plugin == "all_models":
+                if object_3d_plugin in ("duo", "all_models"):
                     built_obj, backend_used = batch_results.get(out_obj_p, (None, "failed"))
                 else:
                     built_obj, backend_used = reconstruct_object_3d_multiview(
@@ -1641,7 +1644,7 @@ def build_parser() -> argparse.ArgumentParser:
     hands_grp.add_argument("--no-hands", dest="has_hands", action="store_false", help="Hand-free video (skip hand masking & palm ruler)")
     p_proc.set_defaults(has_hands=True)
     p_proc.add_argument("--use-gpu", action="store_true", help="Enable GPU 3D reconstruction (Hunyuan3D-2mini / SF3D + SAM-2 + DepthPro)")
-    p_proc.add_argument("--object-3d-plugin", default="hunyuan3d", help="Primary 3D generator: hunyuan3d (default, SF3D fallback), sf3d, auto")
+    p_proc.add_argument("--object-3d-plugin", default="duo", help="3D generator mode: duo (default: Hunyuan3D-2mini + TripoSG mutual fallback), all_models (full 7-model benchmark), hunyuan3d, triposg, sf3d, gemini3d, hybrid, compare, auto")
     p_proc.add_argument("--slice-cuts", action="store_true", help="Auto-slice local MP4 into 0-cut shots before object extraction")
     p_proc.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Persistent per-clip SHA-256 & stage cache directory (defaults to data/clip_cache; e.g. MyDrive/Opsis_Clip_Cache on Colab)")
     p_proc.add_argument("--no-cache", action="store_true", help="Disable persistent clip & stage caching for this run")

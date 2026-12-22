@@ -36,11 +36,10 @@ Instead of reinventing a single research algorithm from scratch, Opsis pragmatic
   Harvests 4–6 sharpest, least-occluded viewpoints as an object rotates, recovers relative virtual camera orbit poses (`opsis/multiview_geometry.py`), and drives **pose-aware 6-face photographic texture baking**.
 * **Global Relative Metric Scale Graph (`opsis/metric_scale_graph.py`)**:
   Jointly solves the metric dimensions of **all co-visible objects** via weighted log-linear least squares combining Gemini/Web product specs (protected against close-up distortion), Depth-Pro per-object depths, and co-visible pixel size ratios.
-* **Multi-Model 3D Mesh Competition (`all_models` | `hunyuan3d` | `gemini3d` | `hybrid` | `compare`) + MuJoCo Prep**:
-  * **`all_models` (Colab default)**: Runs **model-by-model** across the entire batch (`Hunyuan3D-2mv/2mini`, `TripoSG`, `TripoSR/SF3D`, `InstantMesh`, `TRELLIS`, `Gemini 3D CAD`, `Sculpted Silhouette`) on the cleanest SAM-2 cutouts (isotropic uniform scaling, zero VRAM/CPU OOM), grades every mesh with **3D Auto-QA** (`opsis/mesh_qa.py`), promotes the best model automatically, and exposes **all variants + % scores** in Opsis Studio's **`3D Model:`** dropdown.
-  * **`hunyuan3d`**: `Hunyuan3D-2mv` (≥ 18 GB VRAM) → `Hunyuan3D-2mini` → `SF3D/TripoSR` on clean SAM-2 cutouts.
-  * **`gemini3d`**: Procedural connected `Y-up` CAD via **`gemini-3.5-flash-lite`** (`opsis/gemini_3d_builder.py`, zero GPU, ≤ 16k faces) + 6-face photographic texture bake.
-  * **`hybrid` / `compare`**: Routes geometric/prismatic objects (boxes, cases, bottles, scales) to `gemini3d` and organic/mechanical objects to `Hunyuan3D`, or compares both side-by-side.
+* **Lean SOTA 3D Engine (`duo` default: `Hunyuan3D-2mini` + `TripoSG`) & Optional Full Benchmark (`all_models`) + MuJoCo Prep**:
+  * **`duo` (default)**: Runs **Hunyuan3D-2mini** and **TripoSG** model-by-model on the cleanest SAM-2 cutouts (each serving as mutual fallback/competitor, isotropic uniform scaling, per-model persistent caching), grades both with **3D Auto-QA** (`opsis/mesh_qa.py`), and promotes the winner in Opsis Studio.
+  * **`all_models` (optional benchmark)**: Runs all 7 integrated 3D models (`Hunyuan3D-2mv/2mini`, `TripoSG`, `InstantMesh`, `TripoSR/SF3D`, `TRELLIS`, `Gemini 3D CAD`, `Sculpted Silhouette`) side-by-side with per-model caching.
+  * **`hunyuan3d` / `triposg` / `gemini3d` / `hybrid` / `compare`**: Individual or hybrid routing modes remain available via `--object-3d-plugin`.
   * All modes run `pyfqmr` decimation (≤ 16,000 triangles), fast `CoACD` convex hull export (`*_collision.obj`), **shared metric scene-depth plane alignment** for interacting objects, and persistent **local + Colab chunked stage caching** (`data/clip_cache/` or `MyDrive/Developpement/Opsis_Clip_Cache`).
 
 ---
@@ -59,11 +58,11 @@ Opsis Studio provides a lightweight, focused 3-pane web inspector (`http://127.0
 | :---: | :---: |
 | ![Opsis Studio — Video & Objects](docs/images/opsis_studio_video_objects.jpg) | ![Opsis Studio — Object Infos](docs/images/opsis_studio_object_infos.jpg) |
 
-### Multi-Model 3D Reconstruction Contact Sheet (8 Clips / 19 Objects)
+### Multi-Model 3D Benchmark Contact Sheet (6 Competing Generators)
 
-Side-by-side comparison of **5 competing 3D generators** (`Hunyuan3D-2mini`, `TripoSG`, `TripoSR / SF3D`, `Gemini 3D CAD`, `Sculpted Silhouette`) automatically scored by **3D Auto-QA** (`★` = default winner promoted in Opsis Studio):
+Visual benchmark comparing **6 competing 3D generators** (`Hunyuan3D-2mv / 2mini`, `TripoSG`, `InstantMesh (EasyHOI)`, `TripoSR / SF3D`, `Gemini 3D CAD`, `Sculpted Silhouette`) automatically scored by **3D Auto-QA** (`★` = default winner promoted in Opsis Studio) — demonstrating why **`Hunyuan3D-2mini` + `TripoSG`** was selected as the lean default engine:
 
-![Opsis Multi-Model 3D Contact Sheet](docs/images/opsis_3d_contact_sheet.png)
+![Opsis 6-Model 3D Benchmark Contact Sheet](docs/images/opsis_3d_contact_sheet.png)
 
 ### Launch Opsis Studio
 * **Windows**: Double-click `start_web_browser.bat`

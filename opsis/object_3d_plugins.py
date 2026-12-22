@@ -726,8 +726,10 @@ def reconstruct_object_3d_with_plugins(
 
     # Level 2: True 360-deg Generative Image-to-3D plugin(s)
     if plugin_mode == "hunyuan3d":
-        # Primary Hunyuan3D-2mini with SF3D/TripoSR strictly as fallback
-        order = ["hunyuan3d", "sf3d"]
+        # Primary Hunyuan3D-2mini with TripoSG as primary fallback (SF3D/TripoSR secondary)
+        order = ["hunyuan3d", "triposg", "sf3d"]
+    elif plugin_mode == "triposg":
+        order = ["triposg", "hunyuan3d", "sf3d"]
     elif plugin_mode in LEVEL2_GENERATIVE_PLUGINS:
         order = [plugin_mode]
     elif plugin_mode == "trellis":
@@ -876,6 +878,7 @@ def reconstruct_batch_all_models(
     jobs: List[Dict],
     cache_dir: str = "",
     force_recompute: bool = False,
+    enabled_models: Optional[List[str]] = None,
 ) -> Dict[str, Tuple[Optional[str], str]]:
     """
     Memory-safe MODEL-BY-MODEL `all_models` 3D reconstruction across an entire batch of objects
@@ -966,6 +969,10 @@ def reconstruct_batch_all_models(
             use_generative_3d=False,
         )),
     ]
+
+    if enabled_models:
+        allow_set = {m.strip().lower() for m in enabled_models if m and m.strip()}
+        model_stages = [s for s in model_stages if s[0] in allow_set]
 
     for m_idx, (m_id, m_label, is_gpu_heavy, runner) in enumerate(model_stages, start=1):
         # Partition objects into per-model cache hits vs objects that genuinely need generation
