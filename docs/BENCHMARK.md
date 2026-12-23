@@ -24,9 +24,25 @@ Evaluates how accurately `solve_scene_relative_scales` recovers the physical dim
 
 ---
 
-## 2. 6-Model 3D Generator Competition & 20-Clip Corpus Audit
+## 2. 6-Model 3D Generator Competition, Video Processing Time & 20-Clip Corpus Audit
 
-Across **20 curated YouTube clips** (**49 canonical 3D objects** indexed in the Phase 8 `CanonicalObjectLibrary`, **`20 / 20` clips Auto-QA Certified**, `0` quarantined), we benchmarked **6 competing 3D generators** side-by-side on identical SAM-2.1 cutouts (see `docs/images/opsis_3d_contact_sheet.png`):
+Across **20 curated YouTube clips** (**62 scene objects**, average **`3.1` objects/clip**, **49 canonical 3D objects** indexed in the Phase 8 `CanonicalObjectLibrary`, **`20 / 20` clips Auto-QA Certified**, `0` quarantined), we benchmarked **6 competing 3D generators** side-by-side on identical SAM-2.1 cutouts (`scripts/benchmark_6_solvers_timing.py` → [`docs/benchmarks/opsis_6_solvers_timing.json`](benchmarks/opsis_6_solvers_timing.json), visual grid in `docs/images/opsis_3d_contact_sheet.png`).
+
+### End-to-End Video Processing Time per 3D Solver (30 s Clip, 3 Objects)
+
+Shared video stages (1-FPS decode + 1-call Gemini Vision discovery + SAM-2.1 tracking + 6-face UV texture bake + `pyfqmr` decimation + `CoACD` collision hulls + Auto-QA) take **`~27 s` on Colab L4** (`~35 s` on T4), plus per-object 3D mesh generation:
+
+| 3D Solver | Hardware / VRAM | Per-Object Gen (L4 / T4) | **Full 30 s Video (L4)** | **Full 30 s Video (T4)** | Mean Auto-QA | Mean Triangles | Role in Opsis |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Hunyuan3D-2mv / 2mini** | GPU (`8.5 GB`) | `18.5 s` / `42.0 s` | **`82.6 s` (~1.4 min)** | `160.6 s` (~2.7 min) | **`0.748`** | `19,299` | **Primary Default (`duo`)** |
+| **TripoSG** | GPU (`7.2 GB`) | `14.0 s` / `31.0 s` | **`69.1 s` (~1.2 min)** | `127.6 s` (~2.1 min) | `0.610` | `16,005` | **Co-Primary (`duo`)** |
+| **InstantMesh (EasyHOI)** | GPU (`9.8 GB`) | `24.0 s` / `55.0 s` | **`99.1 s` (~1.7 min)** | `199.6 s` (~3.3 min) | `0.603` | `14,884` | Optional (`all_models`) |
+| **TripoSR / SF3D** | GPU (`4.5 GB`) | `1.8 s` / `3.5 s` | **`32.5 s`** | `45.1 s` | `0.605` | `14,485` | Ultra-Fast Fallback |
+| **Gemini 3D CAD (Multi-View)** | Cloud API (`0 GB`) | `5.5 s` / `5.5 s` | **`43.6 s`** | `51.1 s` | **`0.753`** | `451` | Prismatic / Occluded Fallback |
+| **Sculpted Silhouette** | Local CPU (`0 GB`) | `0.25 s` / `0.25 s` | **`27.9 s`** | `35.4 s` | `0.771`* | `10,349` | Offline CPU Baseline |
+| **`duo` Default (`Hunyuan3D + TripoSG`)** | GPU (`8.5 GB` peak) | `32.5 s` / `73.0 s` | **`124.6 s` (~2.1 min)** | `253.6 s` (~4.2 min) | **Best of both** | `≤ 16,000` | **Production Default** |
+
+*\*Sculpted Silhouette receives a `-0.18` ranking penalty in Opsis Studio so deterministic 2.5D reliefs never override true 360° GPU meshes. Re-processing a known video or known catalog objects hits cache in `< 1 s`.*
 
 | 3D Generator | Strengths Observed | Role in Opsis |
 | :--- | :--- | :--- |

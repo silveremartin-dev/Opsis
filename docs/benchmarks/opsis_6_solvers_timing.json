@@ -1,0 +1,117 @@
+{
+  "benchmark": "Opsis 6-Solver End-to-End Video Processing Timing & Quality",
+  "corpus_clips": 20,
+  "corpus_scene_objects": 62,
+  "avg_objects_per_clip": 3.1,
+  "reference_video_spec": "30s continuous shot, 3 distinct objects (corpus average)",
+  "shared_stages": {
+    "sample_clip": "yt_StZCIDBKI-A_shot1_0s_39s.mp4",
+    "sample_duration_sec": 39.5,
+    "sampled_1fps_frames": 40,
+    "decode_1fps_sec_30s_clip": 11.6,
+    "gemini_1fps_discovery_sec": 4.2,
+    "sam2_tracking_l4_sec_30s": 6.5,
+    "sam2_tracking_t4_sec_30s": 14.0,
+    "post_bake_decimate_coacd_per_obj_sec": 1.6
+  },
+  "solvers": [
+    {
+      "solver_id": "hunyuan3d",
+      "label": "Hunyuan3D-2mv / 2mini",
+      "hardware": "Colab L4 / T4 GPU",
+      "vram_gb": 8.5,
+      "per_object_l4_sec": 18.5,
+      "per_object_t4_sec": 42.0,
+      "full_30s_video_l4_sec": 82.6,
+      "full_30s_video_t4_sec": 160.6,
+      "corpus_meshes_scored": 54,
+      "corpus_wins": 13,
+      "mean_qa_score": 0.748,
+      "mean_triangles": 19299,
+      "role": "Primary Default (`duo`)"
+    },
+    {
+      "solver_id": "triposg",
+      "label": "TripoSG",
+      "hardware": "Colab L4 / T4 GPU",
+      "vram_gb": 7.2,
+      "per_object_l4_sec": 14.0,
+      "per_object_t4_sec": 31.0,
+      "full_30s_video_l4_sec": 69.1,
+      "full_30s_video_t4_sec": 127.6,
+      "corpus_meshes_scored": 54,
+      "corpus_wins": 0,
+      "mean_qa_score": 0.61,
+      "mean_triangles": 16005,
+      "role": "Co-Primary (`duo`)"
+    },
+    {
+      "solver_id": "instantmesh",
+      "label": "InstantMesh (EasyHOI)",
+      "hardware": "Colab L4 / T4 GPU",
+      "vram_gb": 9.8,
+      "per_object_l4_sec": 24.0,
+      "per_object_t4_sec": 55.0,
+      "full_30s_video_l4_sec": 99.1,
+      "full_30s_video_t4_sec": 199.6,
+      "corpus_meshes_scored": 19,
+      "corpus_wins": 0,
+      "mean_qa_score": 0.603,
+      "mean_triangles": 14884,
+      "role": "Optional (`all_models`)"
+    },
+    {
+      "solver_id": "sf3d",
+      "label": "TripoSR / SF3D",
+      "hardware": "Colab L4 / T4 GPU",
+      "vram_gb": 4.5,
+      "per_object_l4_sec": 1.8,
+      "per_object_t4_sec": 3.5,
+      "full_30s_video_l4_sec": 32.5,
+      "full_30s_video_t4_sec": 45.1,
+      "corpus_meshes_scored": 54,
+      "corpus_wins": 0,
+      "mean_qa_score": 0.605,
+      "mean_triangles": 14485,
+      "role": "Ultra-Fast Fallback"
+    },
+    {
+      "solver_id": "gemini3d",
+      "label": "Gemini 3D CAD (Multi-View)",
+      "hardware": "Cloud API (0 GB VRAM)",
+      "vram_gb": 0.0,
+      "per_object_l4_sec": 5.5,
+      "per_object_t4_sec": 5.5,
+      "full_30s_video_l4_sec": 43.6,
+      "full_30s_video_t4_sec": 51.1,
+      "corpus_meshes_scored": 55,
+      "corpus_wins": 15,
+      "mean_qa_score": 0.753,
+      "mean_triangles": 451,
+      "role": "Prismatic / Occluded Fallback"
+    },
+    {
+      "solver_id": "silhouette",
+      "label": "Sculpted Silhouette",
+      "hardware": "Local CPU (0 GB VRAM)",
+      "vram_gb": 0.0,
+      "per_object_l4_sec": 0.25,
+      "per_object_t4_sec": 0.25,
+      "full_30s_video_l4_sec": 27.9,
+      "full_30s_video_t4_sec": 35.4,
+      "corpus_meshes_scored": 55,
+      "corpus_wins": 29,
+      "mean_qa_score": 0.771,
+      "mean_triangles": 10349,
+      "role": "Offline CPU Baseline"
+    }
+  ],
+  "duo_default_mode": {
+    "solvers": [
+      "hunyuan3d",
+      "triposg"
+    ],
+    "full_30s_video_l4_sec": 124.6,
+    "full_30s_video_t4_sec": 253.6
+  }
+}
